@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrofluid</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#fff;font:13px system-ui,sans-serif;color:#000}
+  canvas{display:block;width:100vw;height:100vh}
+  #bar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;flex-wrap:wrap;justify-content:center;gap:10px 22px;align-items:center;width:max-content;max-width:94vw}
+  label{display:flex;gap:8px;align-items:center;white-space:nowrap}
+  input{accent-color:#000}
+  input[type=range]{width:150px}
+  output{width:26px;font-variant-numeric:tabular-nums}
+  button{font:inherit;padding:6px 14px;border:1px solid #000;border-radius:20px;background:#fff;cursor:pointer}
+  button[aria-pressed=true]{background:#000;color:#fff}
+  #title{position:fixed;left:10px;top:6px;cursor:pointer;transition:opacity .6s}
+  #hide{position:fixed;top:4px;border:0;background:none;padding:4px 8px}
+  #panel{position:fixed;right:14px;bottom:70px;background:#fff;border:1px solid #000;border-radius:14px;padding:14px;display:grid;gap:8px;max-height:70vh;overflow:auto}
+  #panel[hidden]{display:none}
+  #panel label{justify-content:space-between;gap:16px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<canvas id="title" role="button" tabindex="0" aria-label="Open a new window"></canvas>
+<button id="hide" aria-label="Hide the new window link">×</button>
+<div id="panel" hidden></div>
+<div id="bar"><label>Iridescence <input id="iri" type="range" min="0" max="100" value="0"><output id="val">0</output></label>
+<label><input id="merge" type="checkbox"> Merge when touching</label>
+<button id="music" aria-pressed="false">Visualize music</button><button id="more" aria-expanded="false">Customize</button></div>
+<script>
+"use strict";
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', {antialias:false});
+if (!gl) document.body.textContent = 'This needs WebGL2. Turn on hardware acceleration in Chrome settings.';
+
+/* ---------- spike map: hexagonal-like Rosensweig peaks on a sphere ---------- */
+const S = 512, map = new Float32Array(S*S);
+function buildSpikes(N) {
+const pts = [];
+for (let i = 0; i < N; i++) {
+  const y = 1 - 2*(i+.5)/N, r = Math.sqrt(1-y*y), a = i*2.399963;
+  pts.push([r*Math.cos(a), y, r*Math.sin(a), .85 + .3*Math.random()]);
+}
+const spacing = Math.sqrt(4*Math.PI/N);
+for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+  let x = (i+.5)/S*2-1, y = (j+.5)/S*2-1; const z = 1-Math.abs(x)-Math.abs(y);
+  if (z < 0) { const ox = x; x = (1-Math.abs(y))*Math.sign(ox); y = (1-Math.abs(ox))*Math.sign(y); }
+  const l = Math.hypot(x,y,z); let best = -1, k = 1;
+  for (const p of pts) { const d = (x*p[0]+y*p[1]+z*p[2])/l; if (d > best) { best = d; k = p[3]; } }
+  const a = Math.sqrt(Math.acos(Math.min(1,best))**2 + .0006) / (spacing*.66);
+  map[j*S+i] = Math.pow(Math.max(0, 1-a), 1.9) * k * 1.2;
+}
+}
+buildSpikes(100);
+
+/* ---------- shaders ---------- */
+const VS = `#version 300 es
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position=vec4(p*2.-1.,0,1); }`;
+
+const FS = `#version 300 es
+precision highp float;
+uniform vec2 res, view;
+uniform float time, iri, px;
+uniform sampler2D spikes;
+uniform int nb, nd, nl;
+uniform vec4 blob[8];   // xyz centre, w radius
+uniform vec4 pull[8];   // xyz direction to neighbour, w strength
+uniform vec2 spin[8];   // yaw, spike height
+uniform vec4 drop[32];
+uniform vec4 la[48], lb[48]; // strand ends; a.w radius, b.w bend
+uniform vec3 tint, light;
+uniform vec3 audio;
+uniform float bands[16];       // bass, treble, beat
+out vec4 O;
+
+vec2 oct(vec3 n){
+  n/=abs(n.x)+abs(n.y)+abs(n.z);
+  vec2 s=vec2(n.x>=0.?1.:-1., n.y>=0.?1.:-1.);
+  return (n.z>=0.? n.xy : (1.-abs(n.yx))*s)*.5+.5;
+}
+float smin(float a,float b,float k){ float h=clamp(.5+.5*(b-a)/k,0.,1.); return mix(b,a,h)-k*h*(1.-h); }
+
+float ball(int i, vec3 p){
+  vec3 q=p-blob[i].xyz; float d=length(q), R=blob[i].w;
+  if(d>R*2.4) return d-R*2.1;
+  vec3 n=q/max(d,.001);
+  float c=cos(spin[i].x), s=sin(spin[i].x);
+  vec3 b=vec3(c*n.x+s*n.z, n.y, c*n.z-s*n.x);
+  b.yz=mat2(.921,-.389,.389,.921)*b.yz;           // tilt the spin axis
+  float f=max(dot(n,pull[i].xyz),0.), w=pull[i].w;
+  // field lines: peaks lean toward the neighbouring magnet
+  b=normalize(b - w*.18*f*vec3(pull[i].x*c+pull[i].z*s, pull[i].y, pull[i].z*c-pull[i].x*s));
+  float h=texture(spikes,oct(b)).r;
+  float wave=1.+.09*sin(b.x*5.+time*2.3)*sin(b.y*4.-time*1.7)+.07*sin(b.z*6.+time*3.1);
+  float u=acos(clamp(-n.y,-1.,1.))*4.774; int j=int(u);
+  h*=1.+1.1*mix(bands[min(j,15)],bands[min(j+1,15)],fract(u));
+  float r=R*(.88 + h*spin[i].y*wave*(1.+w*1.1*f*f) + w*.42*pow(f,7.) + .018*sin(n.y*7.+time*4.)*(.3+w));
+  return (d-min(r,R*2.05))*min(.45,.17/spin[i].y);
+}
+float strand(vec3 p, vec4 a, vec4 b){
+  vec3 ba=b.xyz-a.xyz; float len=max(length(ba),.001);
+  float h=clamp(dot(p-a.xyz,ba)/(len*len),0.,1.), arch=sin(h*3.14159);
+  vec3 side=vec3(-ba.y,ba.x,0)/len;
+  vec3 bend=side*arch*(b.w+sin(h*9.+time*4.+b.w)*a.w*(1.2+audio.x*4.));
+  float ends=pow(abs(2.*h-1.),5.);
+  float bead=pow(.5+.5*sin(h*len/(a.w*7.+6.)-time*5.+b.w),6.);
+  float r=a.w*(1.-.45*arch+.8*bead*arch)+min(a.w*1.6,blob[0].w*.07)*ends;
+  return (length(p-a.xyz-ba*h-bend)-r)*.55;
+}
+int Bi[8], Li[20], Di[14], cb=0, cl=0, cd=0;  // nearby objects for this pixel
+float map(vec3 p){
+  float d=1e5, k=blob[0].w*.16;
+  for(int i=0;i<cb;i++) d=smin(d,ball(Bi[i],p),k);
+  for(int i=0;i<cl;i++) d=smin(d,strand(p,la[Li[i]],lb[Li[i]]),k*.75);
+  for(int i=0;i<cd;i++) d=smin(d,length(p-drop[Di[i]].xyz)-drop[Di[i]].w,k);
+  return d;
+}
+
+float panel(vec3 r, vec3 c, vec2 size, float soft){
+  vec3 u=normalize(cross(vec3(0,0,1),c)), v=cross(c,u);
+  if(dot(r,c)<=0.) return 0.;
+  vec2 q=abs(vec2(dot(r,u),dot(r,v)))-size;
+  return 1.-smoothstep(-soft,soft,max(q.x,q.y));
+}
+vec3 studio(vec3 r){
+  float e=.012 + .10*smoothstep(-.1,.9,r.y);
+  e+=1.25*panel(r,normalize(vec3(0,.9,.45)),vec2(.42,.24),.07);     // overhead softbox
+  e+=.95*panel(r,normalize(vec3(-.85,.4,.3)),vec2(.07,.55),.03);    // strip lights
+  e+=.75*panel(r,normalize(vec3(.9,.25,.2)),vec2(.55,.045),.025);
+  e+=.6*panel(r,normalize(vec3(.3,.75,-.6)),vec2(.3,.1),.05);
+  e+=.22*smoothstep(.45,1.,-r.y);                                   // bounce off white floor
+  return vec3(e);
+}
+
+void main(){
+  vec2 f=gl_FragCoord.xy/res;
+  vec2 p=(f-.5)*view;
+
+  // soft contact shadows on the white sweep
+  float sh=0.;
+  for(int i=0;i<nb;i++){ vec2 q=(p-blob[i].xy+vec2(0,blob[i].w*1.75))/(blob[i].w*vec2(1.15,.17)); sh+=.22*exp(-dot(q,q)*1.6); }
+  vec3 bg=mix(vec3(1),light,.7)*(1.-min(sh,.4));
+
+  float top=-1e5, bot=1e5;
+  #define BOUND(c,R) { float l=length(p-c.xy); if(l<R){ float z=sqrt(R*R-l*l); top=max(top,c.z+z); bot=min(bot,c.z-z);} }
+  float R0=blob[0].w;
+  for(int i=0;i<nb;i++) if(cb<8 && length(p-blob[i].xy)<blob[i].w*2.25){ Bi[cb++]=i; BOUND(blob[i], blob[i].w*2.25) }
+  for(int i=0;i<nd;i++) if(cd<14 && length(p-drop[i].xy)<drop[i].w+R0*.3){ Di[cd++]=i; BOUND(drop[i], drop[i].w+R0*.3) }
+  for(int i=0;i<nl;i++){
+    vec2 a=la[i].xy, ba=lb[i].xy-a;
+    float h=clamp(dot(p-a,ba)/max(dot(ba,ba),.001),0.,1.);
+    if(cl<20 && length(p-a-ba*h)<abs(lb[i].w)+la[i].w*3.+R0*.3){ Li[cl++]=i; top=max(top,R0*2.); bot=min(bot,-R0*2.); }
+  }
+  if(top<bot){ O=vec4(bg,1); return; }
+
+  float z=top, near=1e5; bool hit=false;
+  for(int i=0;i<170;i++){
+    float d=map(vec3(p,z));
+    near=min(near,d);
+    if(d<px*.18){ hit=true; break; }
+    z-=max(d,px*.25);
+    if(z<bot) break;
+  }
+  if(!hit){ O=vec4(mix(tint*.4+.03,bg,smoothstep(0.,px*.55,near)),1); return; }
+
+  vec3 P=vec3(p,z); vec2 k=vec2(1,-1); float e=px*.6;
+  vec3 n=normalize(k.xyy*map(P+k.xyy*e)+k.yyx*map(P+k.yyx*e)+k.yxy*map(P+k.yxy*e)+k.xxx*map(P+k.xxx*e));
+  vec3 r=reflect(vec3(0,0,-1),n);
+  float nv=clamp(n.z,0.,1.), fres=.09+.91*pow(1.-nv,3.);
+  float ao=clamp(.45+map(P+n*blob[0].w*.09)/(blob[0].w*.05),.35,1.);
+  vec3 L=studio(r);
+  vec3 col=vec3(.004) + tint*(.3+.5*max(n.y,0.))*ao + L*light*mix(fres,1.,.34)*ao;
+
+  // thin-film tint, only visible where light lands
+  vec3 film=.5+.5*cos(6.2832*(nv*1.7 + r.y*.45 + r.x*.25 + time*.03 + vec3(0,.33,.67)));
+  float lit=smoothstep(.04,.7,L.x);
+  col=mix(col, col*film*1.9 + film*.07*lit*(1.-nv*.5), iri*lit);
+  col=col/(1.+col*.12);
+  O=vec4(pow(col,vec3(.9)),1);
+}`;
+
+function shader(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, S, S, 0, gl.RED, gl.FLOAT, map);
+for (const [k,v] of [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D,k,v);
+const U = {};
+for (const n of ['res','view','time','iri','px','nb','nd','nl','blob','pull','spin','drop','la','lb','audio','tint','light','bands']) U[n] = gl.getUniformLocation(prog, n);
+
+/* ---------- window-to-window link ---------- */
+const id = Math.random().toString(36).slice(2,9), KEY = 'ff:', peers = new Map();
+const bc = 'BroadcastChannel' in window ? new BroadcastChannel('ferrofluid') : null;
+
+function viewport() {
+  const side = Math.max(0, (outerWidth - innerWidth)/2);
+  const top = Math.max(0, outerHeight - innerHeight - side);
+  return {x: screenX + side, y: screenY + top, w: innerWidth, h: innerHeight};
+}
+let me = {id, seed: Math.random()*100, v: viewport(), x: 0, y: 0, R: 100};
+me.x = me.v.x + me.v.w/2; me.y = me.v.y + me.v.h/2;
+
+function send() {
+  const msg = {...me, hidden: document.hidden, at: Date.now()};
+  bc?.postMessage(msg);
+  try { localStorage.setItem(KEY+id, JSON.stringify(msg)); } catch {}
+}
+function receive(m) {
+  if (!m || m.id === id) return;
+  if (m.gone || m.hidden || Date.now() - m.at > 2500) { peers.delete(m.id); return; }
+  const old = peers.get(m.id);
+  peers.set(m.id, {...m, sx: old ? old.sx : m.x, sy: old ? old.sy : m.y, near: old ? old.near : 0});
+}
+if (bc) bc.onmessage = e => receive(e.data);
+addEventListener('storage', e => { if (e.key?.startsWith(KEY) && e.newValue) try { receive(JSON.parse(e.newValue)); } catch {} });
+addEventListener('pagehide', () => { bc?.postMessage({id, gone:true}); try { localStorage.removeItem(KEY+id); } catch {} });
+document.addEventListener('visibilitychange', send);
+try { for (const k of Object.keys(localStorage)) if (k.startsWith(KEY) && Date.now() - JSON.parse(localStorage[k]).at > 5000) localStorage.removeItem(k); } catch {}
+setInterval(send, 250);
+
+/* ---------- personalization (shared by every window) ---------- */
+const SLIDERS = [['size','Fluid size',50,160,100],['spikes','Spike length',30,180,100],['count','Spike count',40,200,100],['spin','Spin speed',0,300,100],
+  ['strings','Number of strings',0,14,9],['thick','String thickness',30,250,100],['drops','Droplets',0,200,100],['sens','Music sensitivity',0,200,100]];
+const DEF = {tint:'#000000', light:'#ffffff'}; SLIDERS.forEach(a => DEF[a[0]] = a[4]);
+let cfg = {...DEF}; try { Object.assign(cfg, JSON.parse(localStorage.getItem('ffset2'))); } catch {}
+const panel = document.getElementById('panel'), more = document.getElementById('more');
+panel.innerHTML = SLIDERS.map(a => `<label>${a[1]}<input type="range" data-k="${a[0]}" min="${a[2]}" max="${a[3]}"></label>`).join('')
+  + '<label>Fluid color<input type="color" data-k="tint"></label><label>Light color<input type="color" data-k="light"></label><button id="reset">Reset</button>';
+let built = 100;
+function applyCfg() {
+  panel.querySelectorAll('[data-k]').forEach(e => e.value = cfg[e.dataset.k]);
+  if (+cfg.count !== built) { built = +cfg.count; buildSpikes(built); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, S, S, 0, gl.RED, gl.FLOAT, map); }
+}
+const saveCfg = () => { localStorage.setItem('ffset2', JSON.stringify(cfg)); applyCfg(); };
+panel.oninput = e => { if (e.target.dataset.k !== 'count') { cfg[e.target.dataset.k] = e.target.value; saveCfg(); } };
+panel.onchange = e => { cfg[e.target.dataset.k] = e.target.value; saveCfg(); };
+document.getElementById('reset').onclick = () => { cfg = {...DEF}; saveCfg(); };
+more.onclick = () => { panel.hidden = !panel.hidden; more.setAttribute('aria-expanded', !panel.hidden); };
+addEventListener('storage', e => { if (e.key === 'ffset2') { cfg = {...DEF, ...JSON.parse(e.newValue)}; applyCfg(); } });
+applyCfg();
+const rgb = h => [1,3,5].map(i => parseInt(h.slice(i,i+2),16)/255);
+
+/* ---------- drag my sphere; double-click sends it home ---------- */
+let drag = null, home = null;
+const at = e => ({x: me.v.x + e.clientX, y: me.v.y + e.clientY});
+canvas.style.touchAction = 'none';
+canvas.onpointerdown = e => {
+  const p = at(e); if (Math.hypot(p.x-me.x, p.y-me.y) > me.R*1.6) return;
+  drag = {dx: me.x-p.x, dy: me.y-p.y}; canvas.setPointerCapture(e.pointerId); canvas.style.cursor = 'grabbing';
+};
+canvas.onpointermove = e => {
+  const p = at(e);
+  if (!drag) { canvas.style.cursor = Math.hypot(p.x-me.x, p.y-me.y) < me.R*1.6 ? 'grab' : ''; return; }
+  vx = (p.x+drag.dx-me.x)*8; vy = (p.y+drag.dy-me.y)*8;
+  me.x = p.x+drag.dx; me.y = p.y+drag.dy; home = {x: me.x-me.v.x-me.v.w/2, y: me.y-me.v.y-me.v.h/2}; send();
+};
+canvas.onpointerup = canvas.onpointercancel = () => { drag = null; canvas.style.cursor = ''; };
+canvas.ondblclick = () => home = null;
+
+/* ---------- spiked headline ---------- */
+const title = document.getElementById('title'), tg = title.getContext('2d'), word = document.createElement('canvas');
+let edges = [], tw = 0, th = 0, fs = 0;
+function makeTitle() {
+  fs = Math.max(16, Math.min(innerWidth*.026, 28));
+  const g = word.getContext('2d', {willReadFrequently:true}), font = `900 ${fs}px "Arial Black", Impact, sans-serif`;
+  g.font = font; tw = Math.ceil(g.measureText('open a new window').width + fs); th = Math.ceil(fs*2);
+  word.width = title.width = tw; word.height = title.height = th; title.style.width = tw+'px';
+  g.font = font; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('open a new window', tw/2, th/2);
+  const a = g.getImageData(0,0,tw,th).data, on = (x,y) => a[(y*tw+x)*4+3] > 128;
+  edges = [];
+  const step = Math.max(3, fs*.18)|0;
+  for (let x = 2; x < tw-2; x += step) {
+    let top = -1, bot = -1;
+    for (let y = 0; y < th; y++) if (on(x,y)) { if (top < 0) top = y; bot = y; }
+    if (top >= 0) edges.push([x,top+3,-1], [x,bot-3,1]);
+  }
+  // wet highlight clipped inside the letters
+  g.globalCompositeOperation = 'source-atop';
+  const gr = g.createLinearGradient(0, th/2-fs/2, 0, th/2+fs/2);
+  [[0,'#000'],[.22,'#000'],[.3,'#fff'],[.4,'#222'],[.55,'#000'],[.8,'#000'],[.86,'#777'],[1,'#000']].forEach(c => gr.addColorStop(...c));
+  g.fillStyle = gr; g.fillRect(0,0,tw,th); g.globalCompositeOperation = 'source-over';
+}
+function drawTitle(t, au) {
+  tg.clearRect(0,0,tw,th); tg.fillStyle = '#000';
+  const w = Math.max(3, fs*.14);
+  edges.forEach(([x,y,d], i) => {
+    const len = fs*(.08 + .2*Math.pow(.5+.5*Math.sin(t*2+i*1.7),3) + au.bass*.08);
+    tg.beginPath(); tg.moveTo(x-w*.7, y); tg.quadraticCurveTo(x-w*.1, y+d*len*.25, x, y+d*len);
+    tg.quadraticCurveTo(x+w*.1, y+d*len*.25, x+w*.7, y); tg.fill();
+  });
+  tg.drawImage(word, 0, 0);
+}
+makeTitle(); addEventListener('resize', makeTitle);
+title.onclick = () => window.open(location.href, '_blank', `popup,width=${Math.round(innerWidth*.8)},height=${innerHeight},left=${screenX+outerWidth},top=${screenY}`);
+const hide = document.getElementById('hide');
+const placeHide = () => hide.style.left = tw + 10 + 'px';
+placeHide(); addEventListener('resize', placeHide);
+let hidden = false; hide.onclick = () => { hidden = true; };
+title.onkeydown = e => { if (e.key === 'Enter') title.onclick(); };
+
+/* ---------- music ---------- */
+const mergeBox = document.getElementById('merge'), musicBtn = document.getElementById('music');
+mergeBox.checked = localStorage.getItem('ffmerge') === '1';
+mergeBox.onchange = () => localStorage.setItem('ffmerge', mergeBox.checked ? '1' : '0');
+addEventListener('storage', e => { if (e.key === 'ffmerge') mergeBox.checked = e.newValue === '1'; });
+
+let audio = null, peak = .15, floor = 0, avgBass = 0, lastBeat = 0;
+const quiet = () => ({bass:0, high:0, level:0, beat:0, bands:Array(16).fill(0)});
+const snd = quiet();
+function stopMusic() {
+  if (!audio) return;
+  audio.stream.getTracks().forEach(t => t.stop()); audio.ctx.close(); audio = null;
+  musicBtn.textContent = 'Visualize music'; musicBtn.setAttribute('aria-pressed', false);
+}
+musicBtn.onclick = async () => {
+  if (audio) return stopMusic();
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({video:true, audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}, systemAudio:'include'});
+    if (!stream.getAudioTracks().length) {
+      stream.getTracks().forEach(t => t.stop());
+      return alert('No audio was shared. Try again and turn on "Share audio" (entire screen or a tab).');
+    }
+    const ctx = new AudioContext(), an = ctx.createAnalyser();
+    an.fftSize = 2048; an.smoothingTimeConstant = 0; an.minDecibels = -80; an.maxDecibels = -10;
+    ctx.createMediaStreamSource(stream).connect(an); ctx.resume();
+    audio = {stream, ctx, an, data: new Uint8Array(an.frequencyBinCount)};
+    stream.getTracks().forEach(t => t.onended = stopMusic);
+    musicBtn.textContent = 'Stop music'; musicBtn.setAttribute('aria-pressed', true);
+  } catch (e) { console.warn(e); }
+};
+function listen(dt) {
+  let x = Array(16).fill(0), hit = 0;
+  const k = cfg.sens/100;
+  if (audio) {
+    audio.an.getByteFrequencyData(audio.data);
+    // 16 log-spaced bands from about 40 Hz to 12 kHz
+    const edge = i => Math.round(2*Math.pow(256, i/16));
+    const v = x.map((_,i) => { const a = edge(i), b = Math.max(a+1, edge(i+1)); let m = 0; for (let j=a;j<b;j++) m = Math.max(m, audio.data[j]); return m/255*(1+i*.025); });
+    peak = Math.max(.35, ...v, peak - dt*.03);
+    x = v.map(n => Math.pow(n/peak, 3)*k);
+  }
+  const mean = (a,b) => x.slice(a,b).reduce((p,q) => p+q, 0)/(b-a);
+  const bass = mean(0,4), high = mean(11,16), level = mean(0,16);
+  if (bass - avgBass > .12*k && performance.now()-lastBeat > 180) { lastBeat = performance.now(); hit = k; }
+  avgBass = bass;
+  // near-instant attack, short release
+  const ease = (from, to) => from + (to-from)*Math.min(1, dt*(to > from ? 50 : 14));
+  snd.bass = ease(snd.bass, bass); snd.high = ease(snd.high, high); snd.level = ease(snd.level, level);
+  snd.bands = snd.bands.map((n,i) => ease(n, x[i]));
+  snd.beat = Math.max(hit, snd.beat*Math.exp(-dt*9));
+}
+setInterval(() => { if (audio) send(); }, 50);
+
+/* ---------- behaviour ---------- */
+const hash = n => { const s = Math.sin(n*127.1 + 311.7)*43758.5453; return s - Math.floor(s); };
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const smooth = t => t*t*(3-2*t);
+const rectGap = (a,b) => Math.hypot(Math.max(0, a.x-b.x-b.w, b.x-a.x-a.w), Math.max(0, a.y-b.y-b.h, b.y-a.y-a.h));
+
+// Both windows derive the same "mood" from the shared clock and their two ids.
+// [bridge, droplets, swirl, bristle]
+const MOODS = [[1,.35,0,.2], [0,1,0,.3], [.6,.5,1,0], [0,.25,.3,1], [1,1,.4,.5]];
+function mood(seed, t) {
+  const c = t/4.5, n = Math.floor(c), m = smooth(clamp((c-n-.7)/.3, 0, 1));
+  const pick = i => MOODS[Math.floor(hash(seed + i*13.37)*MOODS.length)];
+  const a = pick(n), b = pick(n+1);
+  return a.map((v,i) => v + (b[i]-v)*m);
+}
+
+me.yaw = me.seed; me.rate = .55;
+const links = new Map(), meld = new Map();
+let vx = 0, vy = 0, last = performance.now(), quality = 1;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now-last)/1000, .05); last = now;
+  const clock = Date.now()/1000, t = clock % 3600;
+  const v = me.v = viewport();
+  me.R = clamp(Math.min(v.w, v.h)*.2, 50, 230)*cfg.size/100;
+  listen(dt);
+  me.snd = audio ? {...snd} : null;
+  // every window dances to whichever one is listening
+  let A0 = audio ? snd : null;
+  for (const p of peers.values()) if (!A0 && p.snd && Date.now()-p.at < 500) A0 = p.snd;
+  const au = A0 || quiet();
+  me.rate = .55*(1 + au.level*1.5)*cfg.spin/100;
+  drawTitle(t, au);
+  const off = hidden;
+  title.style.visibility = hide.style.visibility = off ? 'hidden' : 'visible';
+  me.yaw = (me.yaw + me.rate*dt) % (Math.PI*2);
+  const cx = v.x + v.w/2, cy = v.y + v.h/2;
+
+  // everyone else, smoothed
+  const all = [];
+  for (const p of peers.values()) {
+    if (Date.now() - p.at > 2500) { peers.delete(p.id); continue; }
+    const s = 1 - Math.exp(-dt*14);
+    p.sx += (p.x-p.sx)*s; p.sy += (p.y-p.sy)*s;
+    all.push(p);
+  }
+  const yawOf = n => n.id === id ? me.yaw : n.yaw + n.rate*Math.min(.5, (Date.now()-n.at)/1000);
+  const nodes = [{...me, sx: me.x, sy: me.y}, ...all.map(p => ({...p}))].sort((a,b) => a.id < b.id ? -1 : 1);
+  const mine = nodes.find(n => n.id === id);
+  const centre = r => [r.x + r.w/2, r.y + r.h/2];
+  const seedOf = str => [...str].reduce((a,c) => (a*31 + c.charCodeAt(0)) % 9973, 7);
+
+  // links between ALL pairs, so strings passing through this window show up too
+  const cand = [], alive = new Set();
+  for (let i = 0; i < nodes.length; i++) for (let j = i+1; j < nodes.length; j++) {
+    const A = nodes[i], B = nodes[j], key = A.id+B.id, a = centre(A.v), b = centre(B.v);
+    const gap = rectGap(A.v, B.v), goal = smooth(clamp(1 - gap/450, 0, 1));
+    const near = (links.get(key) || 0) + (goal - (links.get(key) || 0))*(1 - Math.exp(-dt*2));
+    links.set(key, near); alive.add(key);
+    if (near > .02) cand.push({A, B, near, gap, score: near - Math.hypot(a[0]-b[0], a[1]-b[1])*1e-5});
+  }
+  for (const k of links.keys()) if (!alive.has(k)) links.delete(k);
+  // closest first, at most three links per ball
+  const degree = new Map(), pairs = [];
+  for (const l of cand.sort((a,b) => b.score - a.score)) {
+    const da = degree.get(l.A.id) || 0, db = degree.get(l.B.id) || 0;
+    if (da < 3 && db < 3 && pairs.length < 12) { pairs.push(l); degree.set(l.A.id, da+1); degree.set(l.B.id, db+1); }
+  }
+
+  // my ball: drawn toward all my neighbours at once
+  let tx = cx + (home?.x || 0), ty = cy + (home?.y || 0);
+  const near = pairs.filter(l => l.A.id === id || l.B.id === id).map(l => ({n: l.A.id === id ? l.B : l.A, w: l.near, key: l.A.id+l.B.id}));
+  if (!home && near.length) {
+    let dx = 0, dy = 0, sum = 0;
+    for (const o of near) {
+      const c = centre(o.n.v), d = Math.hypot(c[0]-cx, c[1]-cy) || 1;
+      dx += (c[0]-cx)/d*o.w; dy += (c[1]-cy)/d*o.w; sum += o.w;
+    }
+    const sn = seedOf(near[0].key), m = mood(sn, clock), sign = id < near[0].n.id ? 0 : Math.PI;
+    const lean = (.6 + .4*Math.sin(t*1.3 + sn))*(1 - .6*m[3]) / Math.max(1, sum);
+    tx += dx*lean*Math.max(0, v.w/2 - me.R*1.5) + Math.cos(t*1.8+sign)*m[2]*near[0].w*me.R*.5;
+    ty += dy*lean*Math.max(0, v.h/2 - me.R*1.5) + Math.sin(t*1.8+sign)*m[2]*near[0].w*me.R*.5;
+  }
+  if (!mergeBox.checked && !home) for (const o of near) {
+    const ex = tx - o.n.sx, ey = ty - o.n.sy, e = Math.hypot(ex,ey), room = me.R*3.2*o.w;
+    if (e >= room) continue;
+    const a = seedOf(id)*.618*6.283;
+    tx += (e > 1 ? ex/e : Math.cos(a))*(room-e)*.6; ty += (e > 1 ? ey/e : Math.sin(a))*(room-e)*.6;
+  }
+  vx += ((tx-me.x)*28 - vx*5)*dt; vy += ((ty-me.y)*28 - vy*5)*dt;
+  if (!drag) { me.x += vx*dt; me.y += vy*dt; }
+
+  // merging: any chain of touching windows flows into one ball
+  const root = new Map(nodes.map(n => [n.id, n.id]));
+  const find = x => root.get(x) === x ? x : find(root.get(x));
+  const touching = [];
+  if (mergeBox.checked) for (const l of cand) if (l.gap < (meld.get(l.A.id)?.m > .5 && meld.get(l.B.id)?.m > .5 ? 70 : 40)) {
+    touching.push(l); root.set(find(l.A.id), find(l.B.id));
+  }
+  for (const n of nodes) {
+    const g = nodes.filter(o => find(o.id) === find(n.id));
+    const st = meld.get(n.id) || {m: 0}; meld.set(n.id, st);
+    if (g.length > 1) {
+      const seams = touching.filter(l => find(l.A.id) === find(n.id)).map(({A:{v:a}, B:{v:b}}) =>
+        [(Math.max(a.x,b.x) + Math.min(a.x+a.w, b.x+b.w))/2, (Math.max(a.y,b.y) + Math.min(a.y+a.h, b.y+b.h))/2]);
+      st.x = seams.reduce((s,p) => s+p[0], 0)/seams.length; st.y = seams.reduce((s,p) => s+p[1], 0)/seams.length;
+      st.R = g.reduce((s,o) => s+o.R, 0)/g.length*Math.min(1.8, Math.cbrt(g.length)*1.05);
+      st.lead = g[0];
+    }
+    st.m += ((g.length > 1 ? 1 : 0) - st.m)*(1 - Math.exp(-dt*2.2));
+    n.group = find(n.id); n.mg = st.x === undefined ? 0 : smooth(clamp(st.m,0,1));
+    n.fixedYaw = yawOf(n);
+    if (n.mg > 0) {
+      const lead = st.lead;
+      n.sx += (st.x-n.sx)*n.mg; n.sy += (st.y-n.sy)*n.mg; n.R += (st.R-n.R)*n.mg;
+      const y = n.fixedYaw, to = yawOf(lead);
+      n.fixedYaw = y + Math.atan2(Math.sin(to-y), Math.cos(to-y))*n.mg;
+      n.seed += (lead.seed-n.seed)*n.mg;
+    }
+  }
+
+  // scene in this window's coordinates (origin at centre, y up)
+  const pos = n => [n.sx - cx, cy - n.sy, 0];
+  const blob = [], pull = [], spin = [], drops = [], la = [], lb = [], slot = new Map();
+  // fully merged followers coincide with their leader, so skip them
+  const seen = new Set();
+  const visible = nodes.filter(n => {
+    if (n.mg > .97) { if (seen.has(n.group)) return false; seen.add(n.group); }
+    return Math.abs(n.sx-cx) < v.w/2 + n.R*2.5 && Math.abs(n.sy-cy) < v.h/2 + n.R*2.5;
+  }).sort((a,b) => Math.hypot(a.sx-cx, a.sy-cy) - Math.hypot(b.sx-cx, b.sy-cy)).slice(0,8);
+  if (!visible.length) visible.push(mine);
+  visible.forEach((n,i) => {
+    const P = pos(n);
+    let dx = 0, dy = 0, w = 0;
+    for (const l of pairs) {
+      const o = l.A === n ? l.B : l.B === n ? l.A : null; if (!o) continue;
+      const Q = pos(o), d = Math.hypot(Q[0]-P[0], Q[1]-P[1]) || 1;
+      dx += (Q[0]-P[0])/d*l.near; dy += (Q[1]-P[1])/d*l.near; w = Math.max(w, l.near);
+    }
+    const len = Math.hypot(dx,dy) || 1; w *= 1-n.mg;
+    blob.push(...P, n.R*(1 + au.bass*.07));
+    pull.push(dx/len*.95, dy/len*.95, .3, w);
+    spin.push(n.fixedYaw, (.46 + .04*Math.sin(t*1.9 + n.seed) + w*.12 + au.bass*.08)*cfg.spikes/100);
+    slot.set(n.id, i);
+  });
+
+  // strings and droplets, sharing a fixed budget so more links never cost much more
+  const perLink = Math.max(2, Math.floor(48/Math.max(1, pairs.length)));
+  const dropsPer = Math.ceil(32/Math.max(1, pairs.length));
+  for (const {A, B, near: strength} of pairs) {
+    const s = strength*(A.group === B.group ? 1 - Math.min(A.mg, B.mg) : 1); if (s < .02) continue;
+    const sn = seedOf(A.id+B.id), m = mood(sn, clock), a = pos(A), b = pos(B), R = Math.min(A.R, B.R);
+    const dx = b[0]-a[0], dy = b[1]-a[1], d = Math.hypot(dx,dy) || 1;
+    const stretch = clamp(1.5 - d/(R*8), 0, 1), px_ = -dy/d, py_ = dx/d, count = Math.min(+cfg.strings, perLink);
+    const close = mergeBox.checked ? 0 : smooth(Math.max(clamp(1-rectGap(A.v, B.v)/150, 0, 1), clamp((R*6-d)/(R*3), 0, 1)));
+    for (let j = 0; j < count && la.length < 192; j++) {
+      const r = q => hash(sn + j*17.3 + q*3.1), o = count > 1 ? j/(count-1)*2-1 : 0;
+      const life = .5 + .5*Math.sin(t*(.5+r(1)*.9) + r(2)*6.28);
+      const rope = j % 3 === 0;
+      const thick = R*(rope ? .07 + close*.05 : .018 + r(3)*.04 + close*.01)*cfg.thick/100*s
+        * Math.max(stretch, close)*(.4 + .6*m[0])*(rope ? 1 : smooth(clamp(life*1.8,0,1)))*(1 + au.bass*.15);
+      if (thick < 1.2) continue;
+      const u = o*R*.75, w2 = (o + (r(4)-.5))*R*.7, z = (r(5)-.5)*R*.9;
+      la.push(a[0]+px_*u, a[1]+py_*u, z, Math.min(thick, R*.13));
+      lb.push(b[0]+px_*w2, b[1]+py_*w2, -z*.5, o*R*.6 + Math.sin(t*1.7+j)*R*(.18 + au.beat*.08));
+    }
+    for (let k = 0, made = 0; k < 14*cfg.drops/100 && made < dropsPer && drops.length < 128; k++) {
+      const period = 1.1 + hash(sn+k)*1.7, c = clock/period + hash(k*7.7+sn);
+      const n = Math.floor(c), u = c-n, r = j => hash(sn + k*31 + (n%100000)*.173 + j*5.3);
+      if (r(0) > .45 + .55*m[1] + au.level*.5) continue;
+      const e = smooth(u), q = r(1) > .5 ? e : 1-e;
+      const arc = (r(2)-.5)*R*2.6*Math.sin(u*Math.PI) + Math.sin(u*19 + k)*R*.08;
+      const size = R*(.025 + Math.pow(r(3),3)*.23)*(1 + au.beat*.2)*s*(.6 + .4*Math.sin(u*Math.PI));
+      drops.push(a[0] + dx*q - dy/d*arc, a[1] + dy*q + dx/d*arc, (r(4)-.5)*R*1.6*Math.sin(u*Math.PI), size);
+      made++;
+    }
+    for (const x of [A,B]) if (slot.has(x.id)) spin[slot.get(x.id)*2+1] += m[3]*s*.06;
+  }
+
+  const scale = Math.min(devicePixelRatio, 1.25)*quality;
+  const W = Math.round(v.w*scale), H = Math.round(v.h*scale);
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; gl.viewport(0,0,W,H); }
+  gl.uniform2f(U.res, W, H); gl.uniform2f(U.view, v.w, v.h);
+  gl.uniform1f(U.time, t); gl.uniform1f(U.iri, iri.value/100); gl.uniform1f(U.px, 1/scale);
+  gl.uniform1i(U.nb, visible.length);
+  gl.uniform4fv(U.blob, blob); gl.uniform4fv(U.pull, pull); gl.uniform2fv(U.spin, spin);
+  const nd = drops.length/4;
+  gl.uniform1i(U.nd, nd); if (nd) gl.uniform4fv(U.drop, drops);
+  gl.uniform3fv(U.tint, rgb(cfg.tint)); gl.uniform3fv(U.light, rgb(cfg.light));
+  gl.uniform1fv(U.bands, au.bands);
+  gl.uniform3f(U.audio, au.bass, au.high, au.beat);
+  gl.uniform1i(U.nl, la.length/4); if (la.length) { gl.uniform4fv(U.la, la); gl.uniform4fv(U.lb, lb); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // drop resolution on slower GPUs, restore when there is headroom
+  if (dt > .028) quality = Math.max(.45, quality - .01); else if (dt < .019) quality = Math.min(1, quality + .003);
+}
+const iri = document.getElementById('iri');
+iri.oninput = () => document.getElementById('val').textContent = iri.value;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Absconditum: tesseract</title>
+<style>
+:root{--void:#05010f;--cyan:#5ff6ff;--pink:#ff5fd2;--text:#e8e6ff}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--void);color:var(--text);font-family:"Times New Roman",Times,serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+header,footer{position:fixed;left:0;right:0;text-align:center;pointer-events:none}
+header{top:14px}
+h1{margin:0;font-size:clamp(28px,6vw,52px);font-weight:normal;text-shadow:3px 0 var(--pink),-3px 0 var(--cyan)}
+footer{text-shadow:0 0 4px #000,0 0 4px #000;bottom:14px;padding:0 12px}
+a,button{pointer-events:auto;font:inherit;color:var(--cyan)}
+button{background:var(--void);border:3px outset #99a;padding:4px 12px;cursor:pointer}
+button[aria-pressed="true"]{border-style:inset;color:var(--pink)}
+.gif{position:fixed;width:64px;pointer-events:none}
+details{position:fixed;right:12px;top:84px;max-height:60vh;overflow:auto;background:#0d0826e6;border:3px outset #99a;padding:6px 10px}
+summary{cursor:pointer;color:var(--cyan)}
+label{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:6px 0}
+input[type=range]{width:110px}
+details button{margin:2px}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" aria-label="Rotatable tesseract. Drag or use arrow keys. Hold Shift to rotate through the fourth dimension."></canvas>
+<header><h1>the hidden direction</h1></header>
+<img class="gif" style="left:12px;top:12px" src="https://absconditum.net/gifs/earthspin1.gif" alt="" onerror="this.remove()">
+<img class="gif" style="right:12px;top:12px" src="https://absconditum.net/gifs/earthspin1.gif" alt="" onerror="this.remove()">
+<details id="panel"><summary>Customise</summary></details>
+<footer>
+<p>Drag to turn it. Shift-drag or right-drag to turn it inside out. Scroll to zoom.</p>
+<button id="w" aria-pressed="false">4D drag</button>
+<button id="s" aria-pressed="true">Auto-spin</button>
+<p><a href="index.html">return to the surface</a></p>
+</footer>
+<script>
+const c=document.getElementById('c'),g=c.getContext('2d');
+const $w=document.getElementById('w'),$s=document.getElementById('s');
+// 16 vertices: every combination of ±1 on x,y,z,w
+let V=[...Array(16)].map((_,i)=>[0,1,2,3].map(b=>i>>b&1?1:-1));
+// edges join vertices that differ in exactly one coordinate
+const E=[];
+for(let i=0;i<16;i++)for(let b=0;b<4;b++)if(!(i>>b&1))E.push([i,i|1<<b,b]);
+// two 4D angles (x-w, y-w) and a 3D viewing angle, kept separate so the fold stays clean
+let fx=.5,fy=0,yaw=.45,pitch=.3;
+function spin(a,b,t){return [a*Math.cos(t)-b*Math.sin(t),a*Math.sin(t)+b*Math.cos(t)];}
+let W,H,zoom=1,drag=null;
+function size(){
+  const d=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;
+  c.width=W*d;c.height=H*d;g.setTransform(d,0,0,d,0,0);
+}
+addEventListener('resize',size);size();
+const stars=[...Array(160)].map(()=>[Math.random(),Math.random(),Math.random()*2]);
+function turn(dx,dy,four){if(four){fx+=dx*.008;fy+=dy*.008;}else{yaw+=dx*.008;pitch+=dy*.008;}}
+c.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,four:e.button===2};c.setPointerCapture(e.pointerId);};
+c.onpointermove=e=>{
+  if(!drag)return;
+  turn(e.clientX-drag.x,e.clientY-drag.y,drag.four||e.shiftKey||$w.getAttribute('aria-pressed')==='true');
+  drag.x=e.clientX;drag.y=e.clientY;
+};
+c.onpointerup=c.onpointercancel=()=>drag=null;
+c.oncontextmenu=e=>e.preventDefault();
+c.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.min(2.2,Math.max(.4,zoom*Math.exp(-e.deltaY*.001)));},{passive:false});
+c.onkeydown=e=>{
+  const k={ArrowLeft:[-12,0],ArrowRight:[12,0],ArrowUp:[0,-12],ArrowDown:[0,12]}[e.key];
+  if(k){e.preventDefault();turn(k[0],k[1],e.shiftKey);}
+};
+for(const b of [$w,$s])b.onclick=()=>b.setAttribute('aria-pressed',b.getAttribute('aria-pressed')!=='true');
+if(matchMedia('(prefers-reduced-motion: reduce)').matches)$s.setAttribute('aria-pressed','false');
+const layer=()=>document.createElement('canvas');
+const emit=layer(),refl=layer(),sparks=layer(),small=layer(),tiny=layer();
+const chain=ns=>ns.map(n=>({n,c:layer()}));
+const bloomE=chain([2,4,8,16,32,64]),bloomR=chain([2,4,8]);
+function fit(cv,w,h){if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}}
+function upsample(mips){
+  for(let i=mips.length-1;i>0;i--){
+    const x=mips[i-1].c.getContext('2d');x.imageSmoothingQuality='high';x.globalCompositeOperation='lighter';
+    x.drawImage(mips[i].c,0,0,mips[i-1].c.width,mips[i-1].c.height);x.globalCompositeOperation='source-over';
+  }
+}
+function ctx(cv){fit(cv,c.width,c.height);const x=cv.getContext('2d'),d=c.width/W;x.setTransform(d,0,0,d,0,0);x.clearRect(0,0,W,H);return x;}
+function blur(src,mips){
+  for(const m of mips){
+    fit(m.c,Math.ceil(c.width/m.n),Math.ceil(c.height/m.n));
+    const x=m.c.getContext('2d');x.clearRect(0,0,m.c.width,m.c.height);x.drawImage(src,0,0,m.c.width,m.c.height);src=m.c;
+  }
+}
+const rnd=(n=1)=>(Math.random()-.5)*n;
+function sprite(paint){const s=layer();s.width=s.height=512;const x=s.getContext('2d');x.translate(256,256);x.globalCompositeOperation='lighter';paint(x);return s;}
+function blob(x,px,py,r,col){const q=x.createRadialGradient(px,py,0,px,py,r);q.addColorStop(0,col);q.addColorStop(1,'transparent');x.fillStyle=q;x.fillRect(px-r,py-r,2*r,2*r);}
+const nebula=hue=>sprite(x=>{for(let i=0;i<70;i++)blob(x,rnd(280),rnd(220),30+Math.random()*80,`hsla(${hue+rnd(70)},90%,55%,.06)`);});
+const galaxy=hue=>sprite(x=>{
+  blob(x,0,0,90,`hsla(${hue},100%,85%,.7)`);
+  for(let i=0;i<2600;i++){
+    const k=Math.random(),r=12+k*225,a=(i%3)*2.094+k*5+rnd(.7),s=Math.random()*2.2;
+    x.fillStyle=`hsla(${hue+k*80},90%,75%,${.9-k*.6})`;
+    x.fillRect(Math.cos(a)*r+rnd(14),Math.sin(a)*r+rnd(14),s,s);
+  }
+});
+const sky=[[nebula(270),.2,.3,1,.012,1],[nebula(190),.82,.55,.9,-.016,1],[nebula(320),.6,.1,.7,.02,1],
+  [galaxy(210),.16,.22,.42,.07,.45],[galaxy(320),.85,.24,.3,-.1,.6],[galaxy(35),.74,.6,.18,.14,.35]];
+
+// shooting stars arrive at random intervals
+let meteors=[],nextMeteor=1.5;
+function shoot(x,t,dt){
+  if(S.meteors>0&&t>nextMeteor){
+    const dir=Math.random()<.5?-1:1,speed=500+Math.random()*700;
+    meteors.push({x:Math.random()*W,y:Math.random()*H*.4,vx:dir*speed,vy:speed*(.2+Math.random()*.5),age:0,life:.5+Math.random()*.8});
+    nextMeteor=t+(.4+Math.random()**2*8)/S.meteors;
+  }
+  meteors=meteors.filter(m=>(m.age+=dt)<m.life);
+  for(const m of meteors){
+    m.x+=m.vx*dt;m.y+=m.vy*dt;
+    const tx=m.x-m.vx*.18,ty=m.y-m.vy*.18,q=x.createLinearGradient(m.x,m.y,tx,ty);
+    q.addColorStop(0,`rgba(255,255,255,${1-m.age/m.life})`);q.addColorStop(1,'rgba(95,200,255,0)');
+    x.strokeStyle=q;x.lineWidth=2;x.beginPath();x.moveTo(m.x,m.y);x.lineTo(tx,ty);x.stroke();
+  }
+}
+
+// every setting here gets a control in the panel
+const NAMES={outer:'First cube',inner:'Second cube',link:'Linking edges',corner:'Corners',glass:'Glass tint',bg:'Background'};
+const COL={outer:'#5ff6ff',inner:'#ffd36b',link:'#ff5fd2',corner:'#ffffff',glass:'#8c7dff',bg:'#05010f'};
+// key: label, default, min, max
+const SL={glow:['Glow',1,0,2],blur:['Glass blur',6,1,20],dim:['Glass dimming',.12,0,.5],tint:['Glass tint strength',.05,0,.3],
+  grainy:['Glass grain',.04,0,.2],thick:['Edge thickness',1,.3,3],dots:['Corner size',1,0,3],spin4:['4D spin speed',1,-3,3],
+  spin3:['3D spin speed',1,-8,8],mirror:['Reflection',1,0,1.8],space:['Nebulas and galaxies',1,0,1.8],meteors:['Shooting stars',1,0,5]};
+const S={};for(const k in SL)S[k]=SL[k][1];
+const PRESETS={Void:['#5ff6ff','#ffd36b','#ff5fd2','#ffffff','#8c7dff','#05010f'],Ember:['#ff5a36','#ffc14d','#ff2e63','#fff1d6','#ff7a45','#0f0301'],
+  Toxic:['#8cff3f','#00ffa8','#e8ff47','#eaffea','#2fd17a','#010c05'],Ice:['#bfe9ff','#5aa8ff','#ffffff','#ffffff','#9ccfff','#020817']};
+const DEF={...COL},panel=document.getElementById('panel'),inputs={};
+function save(){try{localStorage.setItem('tesseract',JSON.stringify({COL,S}));}catch(e){}}
+try{const o=JSON.parse(localStorage.getItem('tesseract'));Object.assign(COL,o.COL);Object.assign(S,o.S);}catch(e){}
+function control(key,name,type,store,min,max){
+  const l=document.createElement('label'),i=document.createElement('input');
+  i.type=type;if(type==='range'){i.min=min;i.max=max;i.step=(max-min)/100;}
+  i.value=store[key];i.oninput=()=>{store[key]=type==='range'?+i.value:i.value;save();};
+  l.append(name,i);panel.append(l);inputs[key]=i;
+}
+for(const k in COL)control(k,NAMES[k],'color',COL);
+for(const k in SL)control(k,SL[k][0],'range',S,SL[k][2],SL[k][3]);
+function apply(colours){Object.assign(COL,colours);for(const k in inputs)inputs[k].value=k in COL?COL[k]:S[k];save();}
+function button(name,fn){const b=document.createElement('button');b.textContent=name;b.onclick=fn;panel.append(b);}
+for(const n in PRESETS)button(n,()=>apply(Object.fromEntries(Object.keys(COL).map((k,i)=>[k,PRESETS[n][i]]))));
+button('Reset all',()=>{for(const k in SL)S[k]=SL[k][1];apply(DEF);});
+
+// speckled tile that gives the glass its grain
+const grain=layer();grain.width=grain.height=128;
+{const x=grain.getContext('2d');for(let i=0;i<2400;i++){x.fillStyle=`rgba(255,255,255,${Math.random()*.5})`;x.fillRect(Math.random()*128,Math.random()*128,1.5,1.5);}}
+
+const FLOOR=1.7; // height of the mirror plane in world units
+let R,CY;
+// world point to screen
+function cam(x,y,z){const b=4/Math.max(1.5,4.5-z);return [W/2+x*b*R,CY+y*b*R,b];}
+// 4D point to world
+function world([x,y,z,w]){
+  const a=1.7/Math.max(.7,2.4-w);
+  x*=a;y*=a;z*=a;
+  [x,z]=spin(x,z,yaw);[y,z]=spin(y,z,pitch);
+  return [x,y,z,a];
+}
+const F=[];
+for(let a=0;a<4;a++)for(let b=a+1;b<4;b++)for(let i=0;i<16;i++)
+  if(!(i>>a&1)&&!(i>>b&1))F.push([i,i|1<<a,i|1<<a|1<<b,i|1<<b]);
+
+let last=0;
+// frosted pane: redraw the area behind it blurred, then darken and tint
+function pane(q,grainFill){
+  const d=c.width/W,xs=q.map(p=>p[0]),ys=q.map(p=>p[1]);
+  const x=Math.max(0,Math.floor(Math.min(...xs)-20)),y=Math.max(0,Math.floor(Math.min(...ys)-20));
+  const w=Math.min(W,Math.ceil(Math.max(...xs)+20))-x,h=Math.min(H,Math.ceil(Math.max(...ys)+20))-y;
+  if(w<2||h<2)return;
+  const step=(cv,src,sx,sy,sw,sh,k)=>{
+    cv.width=Math.max(1,Math.round(w/k));cv.height=Math.max(1,Math.round(h/k));
+    const o=cv.getContext('2d');o.imageSmoothingQuality='high';o.drawImage(src,sx,sy,sw,sh,0,0,cv.width,cv.height);
+  };
+  const k=Math.max(1,S.blur);
+  step(small,c,x*d,y*d,w*d,h*d,Math.sqrt(k));
+  step(tiny,small,0,0,small.width,small.height,k);
+  small.getContext('2d').drawImage(tiny,0,0,small.width,small.height);
+  g.save();g.beginPath();for(const p of q)g.lineTo(p[0],p[1]);g.clip();
+  g.imageSmoothingQuality='high';g.drawImage(small,x,y,w,h);
+  g.globalAlpha=S.dim;g.fillStyle='#000';g.fillRect(x,y,w,h);
+  g.globalAlpha=S.tint;g.fillStyle=COL.glass;g.fillRect(x,y,w,h);
+  g.globalAlpha=S.grainy;g.fillStyle=grainFill;g.fillRect(x,y,w,h);
+  g.restore();
+}
+function draw(time=0){
+  const t=time*.001,dt=Math.min(.05,t-last);last=t;
+  if(!drag&&$s.getAttribute('aria-pressed')==='true'){fx+=.012*S.spin4;yaw+=.001*S.spin3;}
+  R=Math.min(W,H)*.2*zoom;CY=H*.42;
+  const horizon=H*.66;
+
+  const U=V.map(v=>{let [x,y,z,w]=v;[x,w]=spin(x,w,fx);[y,w]=spin(y,w,fy);return [x,y,z,w];});
+  // each edge is sampled along its length so it can bend
+  const N=1,paths=new Map();
+  for(const [i,j,axis] of E){
+    const pts=[];
+    for(let n=0;n<=N;n++)pts.push(world(U[i].map((v,k)=>v+(U[j][k]-v)*n/N)));
+    paths.set(i+','+j,{pts,col:axis===3?'link':i&8?'outer':'inner'});
+  }
+  const screen=(p,mirror)=>cam(p[0],mirror?2*FLOOR-p[1]:p[1],p[2]);
+  function edges(x,mirror){
+    x.lineCap=x.lineJoin='round';
+    for(const {pts,col} of paths.values()){
+      const q=pts.map(p=>screen(p,mirror));
+      x.strokeStyle=COL[col];x.lineWidth=Math.min(7,(pts[0][3]+pts[N][3])*1.2*zoom)*S.thick;
+      x.beginPath();for(const p of q)x.lineTo(p[0],p[1]);x.stroke();
+    }
+    x.fillStyle=COL.corner;
+    for(const v of U){const p=world(v),s=screen(p,mirror);x.beginPath();x.arc(s[0],s[1],Math.min(6,p[3]*2.6)*S.dots,0,7);x.fill();}
+  }
+
+  // emissive layer: only light sources go in, so only they bloom
+  shoot(ctx(sparks),t,dt);
+  const e=ctx(emit);edges(e);e.drawImage(sparks,0,0,W,H);blur(emit,bloomE);upsample(bloomE);
+  edges(ctx(refl),true);blur(refl,bloomR);
+
+  g.fillStyle=COL.bg;g.fillRect(0,0,W,H);
+  g.globalCompositeOperation='lighter';
+  g.globalAlpha=Math.min(1,S.space);
+  const M=Math.max(W,H);
+  for(const [s,x,y,size,v,tilt] of sky){
+    const D=M*size;
+    g.save();g.translate(x*W+Math.sin(t*.05+y*7)*30,y*horizon);
+    g.globalAlpha=Math.min(1,S.space);g.rotate(x-.5);g.scale(1,tilt);g.rotate(t*v);g.drawImage(s,-D/2,-D/2,D,D);g.restore();
+  }
+  g.fillStyle='#fff';
+  for(const [x,y,s] of stars){g.globalAlpha=.6+.4*Math.sin(t*2+x*90);g.fillRect(x*W,y*horizon,s,s);}
+  g.globalAlpha=1;g.globalCompositeOperation='source-over';
+
+  // floor plane
+  const q=g.createLinearGradient(0,horizon,0,H);
+  q.addColorStop(0,'rgba(8,4,28,.4)');q.addColorStop(1,'rgba(3,1,12,.95)');
+  g.fillStyle=q;g.fillRect(0,horizon,W,H-horizon);
+  g.save();g.beginPath();g.rect(0,horizon,W,H-horizon);g.clip();
+  g.strokeStyle='rgba(95,160,255,.16)';g.lineWidth=1;
+  const line=(a,b)=>{g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();};
+  for(let k=-6;k<=6;k++){line(cam(k,FLOOR,-6),cam(k,FLOOR,2.5));line(cam(-6,FLOOR,k*.7-1.7),cam(6,FLOOR,k*.7-1.7));}
+  // mirrored geometry, rippled in thin strips
+  const d=c.width/W;
+  g.globalCompositeOperation='lighter';
+  for(let y=horizon;y<H;y+=3){
+    const k=(y-horizon)/(H-horizon),dx=Math.sin(y*.11-t*2)*(1+k*6);
+    g.globalAlpha=Math.min(1,(.55-.25*k)*S.mirror);
+    g.drawImage(refl,0,y*d,refl.width,3*d,dx,y,W,3);
+    const m=bloomR[2].c;g.drawImage(m,0,y*d/8,m.width,3*d/8,dx,y,W,3);
+  }
+  g.restore();
+
+  g.globalAlpha=1;g.globalCompositeOperation='source-over';
+  g.drawImage(sparks,0,0,W,H);
+
+  // paint back to front, so each pane frosts only what is already behind it
+  const items=[];
+  for(const {pts,col} of paths.values())items.push({z:(pts[0][2]+pts[N][2])/2,pts,col});
+  for(const v of U){const p=world(v);items.push({z:p[2],dot:p});}
+  for(const f of F){const c3=f.map(i=>world(U[i]));items.push({z:c3.reduce((s,p)=>s+p[2],0)/4,face:c3.map(p=>screen(p))});}
+  items.sort((a,b)=>a.z-b.z);
+  const grainFill=g.createPattern(grain,'repeat');
+  for(const it of items){
+    if(it.face)pane(it.face,grainFill);
+    else if(it.dot){const s=screen(it.dot);g.fillStyle=COL.corner;g.beginPath();g.arc(s[0],s[1],Math.min(6,it.dot[3]*2.6)*S.dots,0,7);g.fill();}
+    else{
+      const a=screen(it.pts[0]),b=screen(it.pts[N]);
+      g.strokeStyle=COL[it.col];g.lineCap='round';g.lineWidth=Math.min(7,(it.pts[0][3]+it.pts[N][3])*1.2*zoom)*S.thick;
+      g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();
+    }
+  }
+  g.globalCompositeOperation='lighter';
+  g.imageSmoothingQuality='high';
+  for(let n=0;n<2;n++){g.globalAlpha=Math.max(0,Math.min(1,S.glow*.7-n));g.drawImage(bloomE[0].c,0,0,W,H);}
+  g.globalAlpha=1;g.globalCompositeOperation='source-over';
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
