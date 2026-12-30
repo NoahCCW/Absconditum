@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>B I S M U T H</title>
+<meta name="claude:search" content="An interactive 3D bismuth hopper crystal grower. Press and hold to on a crystal to grow arms and random crystal shapes, voxel by voxel, with an optional music-reactive mode, from it from a gold starter cube. Thin-film iridescent metal under studio lighting on black.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  html,body{
+  margin:0;
+  height:100%;
+  overflow:hidden;
+  background:#000;
+  color:#d9c99a;
+  font:14px/1.4 system-ui,sans-serif
+  }
+  canvas{
+  display:block;
+  touch-action:none;
+  cursor:crosshair;
+  user-select:none;
+  -webkit-user-select:none;
+  -webkit-touch-callout:none
+  }
+  #bar{
+  position:fixed;
+  left:0;
+  right:0;
+  bottom:0;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:12px;
+  padding:14px 14px calc(14px + env(safe-area-inset-bottom,0px));
+  pointer-events:none
+  }
+  button,label,select{
+  pointer-events:auto;
+  background:#000;
+  color:inherit;
+  border:1px solid #6d6040;
+  font:inherit;
+  cursor:pointer
+  }
+  input[type=range]{width:110px;vertical-align:middle;accent-color:#c9a94e}
+</style>
+</head>
+<body>
+<div id="bar">
+<span id="hint"></span>
+<button id="music" aria-pressed="false">React to music: off</button>
+<label>Pick local song file<input id="file" type="file" accept="audio/*" hidden></label>
+<label>Music sensitivity <input id="react" type="range" min="1" max="100" value="25"> <output id="reactOut">25%</output></label>
+<select id="limit" aria-label="Growth limit"><option value="250">Small Crystal</option><option value="600">Medium Crystal</option><option value="1100">Large Crystal</option><option value="2500">Huge Crystal</option><option value="Infinity">Limitless Crystal</option></select>
+<button id="recenter">Recenter</button><button id="reset">Restart</button></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+const small = matchMedia('(pointer: coarse)').matches;
+let MAX = small ? 250 : 1100;
+const CHUNK = 4000, LAYER = .075;
+const HELP = 'Mouse over the crystal to grow it, or let music grow it.';
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32,1,.1,500);
+const V = (x,y,z)=>new THREE.Vector3(x,y,z);
+const rand = (a,b)=>a+Math.random()*(b-a);
+
+/* Studio: overhead light is three slim slats with gaps, so tops show stripes rather than a white wash */
+const studio = new THREE.Scene();
+studio.background = new THREE.Color(0x3a3d45);
+function softbox(x,y,z,w,h,color,power){
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(w,h),
+    new THREE.MeshBasicMaterial({color:new THREE.Color(color).multiplyScalar(power), side:THREE.DoubleSide}));
+  p.position.set(x,y,z); p.lookAt(0,0,0); studio.add(p);
+}
+for(const x of [-2.6,0,2.6]) softbox(x,5,0, .55,7, 0xffefd8, x?1.5:2.1);
+softbox(-5,.5,1, 1.6,8, 0xffe2bc, 2.6);
+softbox(5,1,-1, 1.6,8, 0xd0e2ff, 2.6);
+softbox(1,1,5, 5,2.5, 0xffffff, 1.1);
+softbox(0,-1,-5, 9,1.5, 0xe8ecf2, 1.6);
+softbox(0,-5,0, 10,10, 0x141210, 1);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(studio,.01).texture;
+scene.add(camera);
+for(const [x,y,z,color,power] of [[-10,3,-6,0xffd8a8,1.8],[10,1,-7,0xa8c8ff,1.8],[-7,-6,-12,0xff9ad0,1.2],[3,-8,-5,0x9affe0,.8],[1,1,0,0xffffff,.5]]){
+  const l = new THREE.DirectionalLight(color,power); l.position.set(x,y,z); l.target.position.set(0,0,-10);
+  camera.add(l, l.target);
+}
+const sun = new THREE.DirectionalLight(0xfff0d8,2.6);
+sun.castShadow = true; sun.shadow.mapSize.set(2048,2048); sun.shadow.bias = -.0004; sun.shadow.normalBias = .025;
+scene.add(sun);
+
+/* Deep oxide metal with carved terraces and crinkles computed per pixel */
+const material = new THREE.MeshPhysicalMaterial({metalness:1, roughness:.19, clearcoat:.4, clearcoatRoughness:.12, envMapIntensity:1.3});
+material.onBeforeCompile = s=>{
+  s.vertexShader = 'attribute float dp; varying float vDp; varying vec3 vObj, vN;\n' + s.vertexShader.replace('#include <begin_vertex>',
+    '#include <begin_vertex>\n vDp = dp; vN = normalize(mat3(instanceMatrix)*normal); vObj = (instanceMatrix*vec4(transformed,1.)).xyz;');
+  s.fragmentShader = `varying float vDp; varying vec3 vObj, vN;
+    vec3 grad(vec3 p){ p = vec3(dot(p,vec3(127.1,311.7,74.7)), dot(p,vec3(269.5,183.3,246.1)), dot(p,vec3(113.5,271.9,124.6))); return fract(sin(p)*43758.5453)*2.-1.; }
+    float gnoise(vec3 p){ vec3 i=floor(p), f=fract(p), u=f*f*(3.-2.*f);
+      #define G(x,y,z) dot(grad(i+vec3(x,y,z)), f-vec3(x,y,z))
+      return mix(mix(mix(G(0,0,0),G(1,0,0),u.x), mix(G(0,1,0),G(1,1,0),u.x),u.y), mix(mix(G(0,0,1),G(1,0,1),u.x), mix(G(0,1,1),G(1,1,1),u.x),u.y),u.z);
+    }
+    #undef G
+    float relief(vec3 p){ return gnoise(p*3.2) + .45*gnoise(p*7.5); }
+    vec3 oxide(float t){ // old gold, wine, violet, deep blue, teal, emerald
+      vec3 c[6];
+      c[0]=vec3(.78,.46,.07); c[1]=vec3(.50,.02,.18); c[2]=vec3(.20,.03,.48); c[3]=vec3(.01,.08,.52); c[4]=vec3(0.,.34,.36); c[5]=vec3(.07,.38,.05);
+      t = fract(t)*6.; int i = int(floor(t));
+      return mix(c[i % 6], c[(i+1) % 6], smoothstep(0.,1.,fract(t)));
+    }
+  ` + s.fragmentShader.replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+    vec3 an = abs(vN);
+    float top = max(an.x,max(an.y,an.z));
+    vec2 q = an.x>=top ? vObj.yz : an.y>=top ? vObj.zx : vObj.xy;
+    q += .06*vec2(gnoise(vObj*2.3), gnoise(vObj*2.3+9.));
+    vec2 cell = abs(fract(q/.66)-.5);
+    float phase = max(cell.x,cell.y)*14.;                       // nested square terraces
+    float fade = 1. - smoothstep(.3,.9,fwidth(phase));
+    float stair = (floor(phase) + smoothstep(.75,1.,fract(phase))) * fade;
+    float crinkle = gnoise(vObj*9.) + .5*gnoise(vObj*21.);
+    float hill = relief(vObj);
+    float shade = smoothstep(0.,.35, relief(vObj+vec3(.035,.085,.025)) - hill); // higher ground toward the light
+    float valley = smoothstep(.05,-.35, hill);
+    float h = stair*.007 + crinkle*.004 + hill*.045;
+    vec3 px = dFdx(-vViewPosition), py = dFdy(-vViewPosition);
+    vec3 r1 = cross(py,normal), r2 = cross(normal,px);
+    float det = dot(px,r1);
+    normal = normalize(abs(det)*normal - sign(det)*(dFdx(h)*r1 + dFdy(h)*r2));
+    float groove = smoothstep(.55,.75,fract(phase))*(1.-smoothstep(.85,1.,fract(phase)))*fade;
+    float nv = clamp(dot(normal, normalize(vViewPosition)), 0., 1.);
+    float t = dot(vObj,vec3(.16,.21,.11)) + .12*gnoise(vObj*.8) + (1.-nv)*.3 + vDp*.45;
+    vec3 film = mix(oxide(t*smoothstep(.4,1.3,length(vObj))), vec3(1.,.9,.8), pow(1.-nv,5.)*.3);
+    float ao = 1. - .35*vDp;
+    roughnessFactor = clamp(.13 + valley*.28 + crinkle*.08, .08, .48);
+    diffuseColor.rgb = film*ao*(1.-.4*groove)*(1.-.35*shade)*(1.-.15*valley);`);
+};
+
+/* Perlin noise, so neighbouring shards vary together like real growth */
+const perm = Array.from({length:256},(_,i)=>i).sort(()=>Math.random()-.5); perm.push(...perm);
+function perlin(x,y,z){
+  const X=Math.floor(x)&255, Y=Math.floor(y)&255, Z=Math.floor(z)&255; x-=Math.floor(x); y-=Math.floor(y); z-=Math.floor(z);
+  const fade=t=>t*t*t*(t*(t*6-15)+10), mix=THREE.MathUtils.lerp, u=fade(x), v=fade(y), w=fade(z);
+  const g=(i,j,k)=>{ const h=perm[perm[perm[X+i]+Y+j]+Z+k]&15, a=x-i, b=y-j, c=z-k, p=h<8?a:b, q=h<4?b:h==12||h==14?a:c; return (h&1?-p:p)+(h&2?-q:q); };
+  return mix(mix(mix(g(0,0,0),g(1,0,0),u), mix(g(0,1,0),g(1,1,0),u),v), mix(mix(g(0,0,1),g(1,0,1),u), mix(g(0,1,1),g(1,1,1),u),v),w);
+}
+
+/* Everything is built from small bars. Three shades: rim, step, hollow. */
+const protos = [0,.45,.85].map(depth=>{
+  const g = new THREE.BoxGeometry(2,2,2);
+  g.setAttribute('dp', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count).fill(depth),1));
+  return g;
+});
+const chunks = protos.map(()=>[]);
+let crystals, active, used, reach, clock;
+const M = new THREE.Matrix4(), Q = new THREE.Vector3(), e3 = new THREE.Vector3();
+const FACES = [[0,-1,0],[-1,0,0],[1,0,0],[0,0,-1],[0,0,1],[0,1,0]];
+function place(c){
+  const k = THREE.MathUtils.clamp(c.age/c.dur,0,1), e = k*k*(3-2*k), on = k ? 1 : 0;
+  Q.copy(c.base).addScaledVector(c.y, c.h[1]*e);
+  M.makeBasis(c.x,c.y,c.z).scale(e3.set(Math.max(1e-5,c.h[0]*on), Math.max(1e-5,c.h[1]*e), Math.max(1e-5,c.h[2]*on))).setPosition(Q);
+  c.mesh.setMatrixAt(c.i,M); c.mesh.instanceMatrix.needsUpdate = true;
+}
+/* A bar that extrudes from base along y. h = half [width, length, height] */
+function piece(v, base, y, x, h, delay){
+  const z = x.clone().cross(y), n = used[v]++, k = Math.floor(n/CHUNK);
+  if(!chunks[v][k]){
+    const m = new THREE.InstancedMesh(protos[v], material, CHUNK);
+    m.count=0; m.frustumCulled=false; m.castShadow=m.receiveShadow=true; scene.add(m); chunks[v][k]=m;
+  }
+  const c = {base, x, y, z, h, age:-delay, dur:.22, mesh:chunks[v][k], i:n%CHUNK};
+  c.mesh.count = c.i+1; active.push(c); place(c);
+}
+/* A crystal is laid down layer by layer: a floor of strips, then spiralling walls that
+   thin out toward the top into a stepped hopper. Pyramids shrink layer by layer instead. */
+function add(mid, up, side, h, pyr, plain){
+  if(crystals.length>=MAX) return false;
+  const front = side.clone().cross(up), [w,l,d] = h;
+  const abs = v=>V(Math.abs(v.x),Math.abs(v.y),Math.abs(v.z));
+  const ext = abs(side).multiplyScalar(w).addScaledVector(abs(up),l).addScaledVector(abs(front),d);
+  const tip = mid.clone().addScaledVector(up,l*.9);
+  if(crystals.some(o=>o.box.containsPoint(mid) && o.box.containsPoint(tip))) return false;   // fully buried
+  crystals.push({mid, h, born: plain?-9:clock, box:new THREE.Box3(mid.clone().sub(ext), mid.clone().add(ext))});
+  reach = Math.max(reach, mid.length()+Math.max(...h));
+  const layers = Math.max(4, Math.round(2*l/LAYER)), lh = l/layers, step = Math.min(.09, 1.8/layers);
+  const at = (a,y,b)=>mid.clone().addScaledVector(side,a).addScaledVector(up,y).addScaledVector(front,b);
+  const neg = v=>v.clone().negate(), turn = Math.floor(rand(0,4));
+  for(let k=0;k<layers;k++){
+    const f = k/layers, shrink = pyr ? 1-.82*f : 1, rib = k%2 ? .955 : 1;
+    const A = w*shrink*rib, B = d*shrink*rib, y = -l+(2*k+1)*lh, t = plain?0:k*step, H = lh*1.12;
+    const floor = pyr || f<.45;
+    if(floor){   // three strips, one after another
+      for(let j=0;j<3;j++) piece(f<.45?0:1, at(-A,y,(j-1)*B*.667), side.clone(), neg(front), [B*.34,A,H], t+(plain?0:j*step/3));
+      continue;
+    }
+    const q = (f-.45)/.55, W = Math.min(A,B)*(.62-.46*q)*.5;   // half thickness of the wall
+    const bars = [
+      [at(-A,y,-B+W), side.clone(), A], [at(A-W,y,-B), front.clone(), B],
+      [at(A,y,B-W), neg(side), A],      [at(-A+W,y,B), neg(front), B]];
+    for(let j=0;j<4;j++){
+      const [base,dir,len] = bars[(j+turn)%4];
+      piece(q>.8?0:1, base, dir, up.clone().cross(dir), [W,len,H], t+(plain?0:j*step/4));
+    }
+  }
+  // floor of the hollow, then a small square-spiral key standing in it
+  if(!pyr){
+    const t = plain?0:layers*.45*step;
+    for(let j=0;j<3;j++) piece(2, at(-w*.8,-l*.1,(j-1)*d*.54), side.clone(), neg(front), [d*.27,w*.8,lh], t);
+    let x=-w*.42, z=-d*.42;
+    [[w*.42,-d*.42],[w*.42,d*.42],[-w*.42,d*.42],[-w*.42,-d*.1],[w*.12,-d*.1],[w*.12,d*.14]].forEach(([nx,nz],j)=>{
+      const from = at(x,l*.2,z), dir = at(nx,l*.2,nz).sub(from), len = dir.length(); x=nx; z=nz;
+      dir.normalize();
+      piece(1, from, dir, up.clone().cross(dir), [Math.min(w,d)*.06,len/2,l*.3], plain?0:layers*step+j*.1);
+    });
+  }
+  return true;
+}
+
+/* Axis vector nearest to n */
+function axisOf(n){
+  const a=[Math.abs(n.x),Math.abs(n.y),Math.abs(n.z)], i=a.indexOf(Math.max(...a));
+  return V(0,0,0).setComponent(i, Math.sign(n.getComponent(i))||1);
+}
+const snap = p=>p.set(...p.toArray().map(v=>Math.round(v/.1)*.1));
+/* A colony: a main cube or prism, then smaller ones stepping off it on the cubic grid */
+function* colony(spot){
+  while(true){
+    const {p, n} = spot();
+    const up = axisOf(n), side = V(up.y,up.z,up.x), front = side.clone().cross(up);
+    const w = .22+.2*Math.abs(perlin(p.x*1.7+.3,p.y*1.7+.6,p.z*1.7+.9))+rand(0,.08);
+    const l = w*(Math.random()<.65 ? 1 : rand(1.2,1.8));
+    const mid = snap(p.clone().addScaledVector(n, l*.45));
+    yield [mid, up, side, [w,l,w*(Math.random()<.6?1:rand(.7,1.2))], Math.random()<.25];
+    for(let i=0, total=Math.floor(rand(2,6)); i<total; i++){
+      const bw = w*rand(.45,.7), a = i*1.57+rand(-.3,.3);
+      const q = mid.clone().addScaledVector(side, Math.cos(a)*(w+bw*.5)).addScaledVector(front, Math.sin(a)*(w+bw*.5)).addScaledVector(up, rand(-.3,.8)*l);
+      if(Math.random()<.06){   // the rare offshoot that ignores the grid
+        const tilt = up.clone().add(V(rand(-1,1),rand(-1,1),rand(-1,1))).normalize();
+        const across = V(tilt.y,tilt.z,tilt.x).cross(tilt).normalize();
+        yield [q, tilt, across, [bw*.5,bw*2.2,bw*.5], true];
+      } else yield [snap(q), up, side, [bw,bw*rand(.8,1.3),bw], Math.random()<.3];
+    }
+  }
+}
+/* Music only: the further out a branch has got, the more of its growth goes back to the centre.
+   Proximity 1 = 0.2 units. At 10 the centre takes 10%; past that the share climbs faster, up to 85%. */
+function centreShare(p){
+  const prox = p.length()/.2;
+  return Math.min(.85, prox<=10 ? prox*.01 : .1+(prox-10)*.025);
+}
+function surface(d){   // walk out from the middle until clear of the crystal
+  const p = V(0,0,0);
+  for(let t=0; t<60; t+=.12){ p.copy(d).multiplyScalar(t); if(!crystals.some(c=>c.box.containsPoint(p))) break; }
+  return {p, n:d};
+}
+const scatter = ()=>V(rand(-1,1),rand(-1,1),rand(-1,1));
+/* Shortest of a few directions, so hollows fill first and the whole thing stays round */
+function shallowest(make, tries){
+  let best;
+  for(let i=0;i<tries;i++){ const s=surface(make().normalize()); if(!best || s.p.lengthSq()<best.p.lengthSq()) best=s; }
+  return best;
+}
+function faceSpot(face){   // each band owns a wide cone; together the six cover the sphere
+  const axis = V(...face);
+  return ()=>{
+    const s = shallowest(()=>scatter().add(axis), 4);
+    return Math.random()<centreShare(s.p) ? shallowest(scatter, 8) : s;
+  };
+}
+function pull(job, amount){
+  job.owed = Math.min(job.owed+amount, 6);
+  for(let tries=0; job.owed>=1 && tries<12 && crystals.length<MAX; tries++) if(add(...job.gen.next().value)) job.owed--;
+}
+
+/* Music: six frequency bands, each always feeding the same face */
+let audio=null, jobs=[], gain=1;
+const react = document.getElementById('react');
+react.oninput = ()=>{ gain = react.value/25; document.getElementById('reactOut').value = react.value+'%'; };
+react.oninput();
+const BANDS = [[30,140],[140,400],[400,1100],[1100,2800],[2800,6000],[6000,14000]];
+function listen(dt){
+  const {an,data,wave} = audio;
+  an.getByteFrequencyData(data); an.getFloatTimeDomainData(wave);
+  const rms = Math.sqrt(wave.reduce((t,v)=>t+v*v,0)/wave.length);
+  const db = 20*Math.log10(rms+1e-6) + (audio.mic ? 10 : 0);
+  const now = THREE.MathUtils.clamp((db+42)/34, 0, 1);           // 0 = near silence, 1 = very loud
+  audio.loud += (now-audio.loud)*Math.min(1, dt*(now>audio.loud ? 8 : 2));
+  const hz = audio.ctx.sampleRate/an.fftSize;
+  const levels = BANDS.map(([lo,hi])=>{
+    let sum=0, n=0;
+    for(let i=Math.floor(lo/hz); i<=hi/hz && i<data.length; i++){ sum+=data[i]; n++; }
+    return sum/n/255;
+  });
+  const bass = levels[0], hit = Math.max(0, bass-audio.bass-.04);
+  audio.bass += (bass-audio.bass)*Math.min(1,dt*6);
+  if(bass>.55 && now>.4) audio.surge = Math.min(1, audio.surge + hit*5*now*gain);
+  audio.surge *= Math.exp(-dt*4);
+  if(db<-50) return;                                             // silence: nothing grows
+  const calm = (.2 + 4*audio.loud**3)*gain, burst = 14*audio.surge**1.5*gain;   // crystals a second // voxels a second
+  const weight = levels.map(e=>e**4), total = weight.reduce((a,b)=>a+b,0) || 1;
+  levels.forEach((e,b)=>{
+    const job = jobs[b] ||= {owed:0, gen:colony(faceSpot(FACES[b]))};
+    pull(job, (calm*weight[b]/total + (b===0 ? burst*.3 : burst*.14))*dt*(b===0 ? .5 : 1));
+  });
+}
+const button = document.getElementById('music'), hint = document.getElementById('hint');
+function stopMusic(){
+  if(!audio) return;
+  audio.stream?.getTracks().forEach(t=>t.stop()); audio.player?.pause(); audio.ctx.close(); audio=null;
+  button.textContent='React to music: off'; button.setAttribute('aria-pressed','false'); hint.textContent=HELP;
+}
+function startMusic({stream, player, mic}, message){
+  const ctx = new AudioContext(), an = ctx.createAnalyser();
+  an.fftSize=2048; an.smoothingTimeConstant=.55;
+  const src = stream ? ctx.createMediaStreamSource(stream) : ctx.createMediaElementSource(player);
+  src.connect(an); if(player){ an.connect(ctx.destination); player.play(); }
+  ctx.resume(); audio={ctx,an,stream,player,mic, data:new Uint8Array(an.frequencyBinCount), wave:new Float32Array(an.fftSize), loud:0, bass:0, surge:0}; jobs=[];
+  stream?.getAudioTracks()[0].addEventListener('ended',stopMusic);
+  button.textContent='React to music: on'; button.setAttribute('aria-pressed','true'); hint.textContent=message;
+}
+button.onclick = async ()=>{
+  if(audio) return stopMusic();
+  const allowed = navigator.mediaDevices?.getDisplayMedia && (document.featurePolicy?.allowsFeature('display-capture') ?? true);
+  if(allowed) try{
+    const stream = await navigator.mediaDevices.getDisplayMedia({video:true, audio:true, systemAudio:'include'});
+    if(stream.getAudioTracks().length) return startMusic({stream},'Listening to system audio.');
+    stream.getTracks().forEach(t=>t.stop());
+    hint.textContent='No audio was shared. Try again and turn on “Share audio”.'; return;
+  }catch(err){ if(err.name==='NotAllowedError'){ hint.textContent='Sharing was cancelled or blocked. You can play a song file instead.'; return; } }
+  try{
+    startMusic({mic:true, stream: await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}})},
+      'System audio is unavailable here, so this is using the microphone.');
+  }catch{ hint.textContent='Audio capture is unavailable here. Use “Play a song file”.'; }
+};
+document.getElementById('file').onchange = e=>{
+  const f=e.target.files[0]; if(!f) return; stopMusic();
+  startMusic({player:new Audio(URL.createObjectURL(f))},'Growing to your song.'); e.target.value='';
+};
+
+/* Pointer, camera and loop */
+let yaw, pitch, dist, zoom, hand=null, panned=false, panning=null;
+const pivot = new THREE.Vector3(), side = new THREE.Vector3(), up = new THREE.Vector3();
+function recenter(){ pivot.set(0,0,0); panned=false; zoom=1; }
+const ray = new THREE.Raycaster(), mouse = new THREE.Vector2(), plane = new THREE.Plane(), P = new THREE.Vector3(), target = new THREE.Vector3();
+const hitPoint = new THREE.Vector3();
+function pick(){
+  ray.setFromCamera(mouse,camera);
+  let best=null, near=Infinity;
+  for(const c of crystals){
+    if(clock-c.born<.8 || !ray.ray.intersectBox(c.box,hitPoint)) continue;
+    const d=hitPoint.distanceToSquared(ray.ray.origin);
+    if(d<near){ near=d; best={c, point:hitPoint.clone()}; }
+  }
+  return best;
+}
+function reset(){
+  crystals=[]; active=[]; used=Array(protos.length).fill(0); reach=1; clock=0; jobs=[]; hand=null;
+  chunks.flat().forEach(m=>m.count=0);
+  yaw=.7; pitch=.55; dist=0; recenter();
+  add(V(0,0,0), V(0,1,0), V(1,0,0), [.65,.65,.65], false, true);
+  active.forEach(c=>{ c.age=9; place(c); }); active=[];
+  if(!audio) hint.textContent=HELP;
+}
+const el = renderer.domElement, pointers = new Map(); let turning=false;
+const aim = e=>mouse.set(e.clientX/innerWidth*2-1, 1-e.clientY/innerHeight*2);
+el.addEventListener('pointerdown',e=>{
+  el.setPointerCapture(e.pointerId); pointers.set(e.pointerId,[e.clientX,e.clientY]); aim(e);
+  if(e.button===2){ panning = {travel:0}; hand=null; turning=false; return; }
+  const c = e.button===0 && pointers.size===1 ? pick() : null;
+  turning = !c; hand=null;
+  if(c){
+    speed=moved=0;
+    const root = c.point, out = root.clone().sub(c.c.mid).normalize();
+    hand = {owed:1, gen:colony(()=>{
+      ray.setFromCamera(mouse,camera);
+      plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(P).negate(), root);
+      ray.ray.intersectPlane(plane,target);
+      // start from whichever crystal is now closest to the pointer, so growth stays attached
+      let near=c.c; for(const o of crystals) if(o.mid.distanceToSquared(target)<near.mid.distanceToSquared(target)) near=o;
+      const n = target.clone().sub(near.mid);
+      if(n.lengthSq()<.05) n.copy(out); n.normalize();
+      return {p:near.mid.clone().addScaledVector(n, Math.min(...near.h)), n};
+    })};
+  }
+});
+el.addEventListener('pointermove',e=>{
+  const old=pointers.get(e.pointerId); if(!old) return;
+  if(panning){
+    const dx=e.clientX-old[0], dy=e.clientY-old[1], unit = 2*dist*zoom*Math.tan(THREE.MathUtils.degToRad(camera.fov/2))/innerHeight;
+    panning.travel += Math.hypot(dx,dy); panned = true;
+    pivot.addScaledVector(side.setFromMatrixColumn(camera.matrixWorld,0), -dx*unit).addScaledVector(up.setFromMatrixColumn(camera.matrixWorld,1), dy*unit);
+  }
+  else if(turning){ yaw-=(e.clientX-old[0])*.008/pointers.size; pitch=Math.max(-1.4,Math.min(1.4,pitch+(e.clientY-old[1])*.006/pointers.size)); }
+  else { moved += Math.hypot(e.clientX-old[0], e.clientY-old[1]); aim(e); }
+  pointers.set(e.pointerId,[e.clientX,e.clientY]);
+});
+const release = e=>{
+  if(panning && e.type==='pointerup' && panning.travel<5){ aim(e); const c=pick(); if(c){ pivot.copy(c.point); panned=true; } }
+  panning=null; pointers.delete(e.pointerId); hand=null;
+};
+['pointerup','pointercancel','lostpointercapture'].forEach(n=>el.addEventListener(n,release));
+addEventListener('blur',()=>{ pointers.clear(); hand=panning=null; });
+el.addEventListener('contextmenu',e=>e.preventDefault());
+el.addEventListener('wheel',e=>{ e.preventDefault(); zoom=THREE.MathUtils.clamp(zoom*Math.exp(e.deltaY*.001),.08,4); },{passive:false});
+document.getElementById('reset').onclick=reset;
+document.getElementById('recenter').onclick=recenter;
+const limit = document.getElementById('limit');
+limit.value = String(MAX);
+limit.onchange = ()=>{ MAX = Number(limit.value); limit.blur(); if(crystals.length<MAX && !audio) hint.textContent=HELP; };
+let speed=0, moved=0;
+function resize(){ renderer.setSize(innerWidth,innerHeight); camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize',resize); resize(); reset();
+
+let last=performance.now();
+renderer.setAnimationLoop(now=>{
+  const dt=Math.min(.05,(now-last)/1000); last=now; clock+=dt;
+  if(audio){ listen(dt); if(!hand) yaw+=dt*.15; }
+  speed += (moved/Math.max(dt,.001) - speed)*Math.min(1,dt*8); moved=0;
+  if(hand) pull(hand, (audio ? .8 : 1.5 + Math.min(speed,1600)*.01)*dt); // faster mouse, faster growth
+  active = active.filter(c=>{ c.age+=dt; place(c); return c.age<c.dur; });
+  if(sun.userData.reach!==reach){
+    sun.userData.reach=reach; const r=reach*1.4, cam=sun.shadow.camera;
+    sun.position.set(.45,1,.55).multiplyScalar(r*2);
+    Object.assign(cam,{left:-r,right:r,top:r,bottom:-r,near:.1,far:r*5}); cam.updateProjectionMatrix();
+  }
+  if(crystals.length>=MAX) hint.textContent='Limit reached. Raise it or start over.';
+  const want = 3 + reach*3.4/Math.min(1,camera.aspect);
+  dist = !dist ? want : hand || panned ? dist : dist+(want-dist)*Math.min(1,dt*.8);
+  camera.position.set(Math.sin(yaw)*Math.cos(pitch), Math.sin(pitch), Math.cos(yaw)*Math.cos(pitch)).multiplyScalar(dist*zoom).add(pivot);
+  camera.lookAt(pivot); camera.updateMatrixWorld();
+  renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>

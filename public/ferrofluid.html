@@ -19,6 +19,12 @@
   #panel{position:fixed;right:14px;bottom:70px;background:#fff;border:1px solid #000;border-radius:14px;padding:14px;display:grid;gap:8px;max-height:70vh;overflow:auto}
   #panel[hidden]{display:none}
   #panel label{justify-content:space-between;gap:16px}
+  #bar{display:grid;grid-template-columns:repeat(4,auto);gap:2px;max-width:none}
+  #bar button,#bar label{display:block;position:relative;border:0;padding:0;background:none!important;line-height:0;cursor:pointer}
+  #bar input{position:absolute;opacity:0;width:1px;height:1px}
+  #bar :focus-visible,#bar label:focus-within{outline:2px solid #000}
+  @media (max-width:900px){#bar{grid-template-columns:repeat(2,auto)}}
+  .nohud :is(#bar,#title,#hide,#panel){display:none!important}
 </style>
 </head>
 <body>
@@ -26,9 +32,12 @@
 <canvas id="title" role="button" tabindex="0" aria-label="Open a new window"></canvas>
 <button id="hide" aria-label="Hide the new window link">×</button>
 <div id="panel" hidden></div>
-<div id="bar"><label>Iridescence <input id="iri" type="range" min="0" max="100" value="0"><output id="val">0</output></label>
-<label><input id="merge" type="checkbox"> Merge when touching</label>
-<button id="music" aria-pressed="false">Visualize music</button><button id="more" aria-expanded="false">Customize</button></div>
+<div id="bar">
+  <label><input id="merge" type="checkbox" aria-label="Merge when touching"><canvas></canvas></label>
+  <button id="music" aria-label="Visualize music" aria-pressed="false"><canvas></canvas></button>
+  <button id="more" aria-label="Customize" aria-expanded="false"><canvas></canvas></button>
+  <button id="hud" aria-label="Click H to toggle HUD"><canvas></canvas></button>
+</div>
 <script>
 "use strict";
 const canvas = document.getElementById('c');
@@ -227,7 +236,7 @@ try { for (const k of Object.keys(localStorage)) if (k.startsWith(KEY) && Date.n
 setInterval(send, 250);
 
 /* ---------- personalization (shared by every window) ---------- */
-const SLIDERS = [['size','Fluid size',50,160,100],['spikes','Spike length',30,180,100],['count','Spike count',40,200,100],['spin','Spin speed',0,300,100],
+const SLIDERS = [['iri','Iridescence',0,100,0],['size','Fluid size',50,160,100],['spikes','Spike length',30,180,100],['count','Spike count',40,200,100],['spin','Spin speed',0,300,100],
   ['strings','Number of strings',0,14,9],['thick','String thickness',30,250,100],['drops','Droplets',0,200,100],['sens','Music sensitivity',0,200,100]];
 const DEF = {tint:'#000000', light:'#ffffff'}; SLIDERS.forEach(a => DEF[a[0]] = a[4]);
 let cfg = {...DEF}; try { Object.assign(cfg, JSON.parse(localStorage.getItem('ffset2'))); } catch {}
@@ -265,46 +274,99 @@ canvas.onpointermove = e => {
 canvas.onpointerup = canvas.onpointercancel = () => { drag = null; canvas.style.cursor = ''; };
 canvas.ondblclick = () => home = null;
 
-/* ---------- spiked headline ---------- */
-const title = document.getElementById('title'), tg = title.getContext('2d'), word = document.createElement('canvas');
-let edges = [], tw = 0, th = 0, fs = 0;
-function makeTitle() {
-  fs = Math.max(16, Math.min(innerWidth*.026, 28));
-  const g = word.getContext('2d', {willReadFrequently:true}), font = `900 ${fs}px "Arial Black", Impact, sans-serif`;
-  g.font = font; tw = Math.ceil(g.measureText('open a new window').width + fs); th = Math.ceil(fs*2);
-  word.width = title.width = tw; word.height = title.height = th; title.style.width = tw+'px';
-  g.font = font; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('open a new window', tw/2, th/2);
-  const a = g.getImageData(0,0,tw,th).data, on = (x,y) => a[(y*tw+x)*4+3] > 128;
-  edges = [];
-  const step = Math.max(3, fs*.18)|0;
-  for (let x = 2; x < tw-2; x += step) {
-    let top = -1, bot = -1;
-    for (let y = 0; y < th; y++) if (on(x,y)) { if (top < 0) top = y; bot = y; }
-    if (top >= 0) edges.push([x,top+3,-1], [x,bot-3,1]);
-  }
-  // wet highlight clipped inside the letters
-  g.globalCompositeOperation = 'source-atop';
-  const gr = g.createLinearGradient(0, th/2-fs/2, 0, th/2+fs/2);
-  [[0,'#000'],[.22,'#000'],[.3,'#fff'],[.4,'#222'],[.55,'#000'],[.8,'#000'],[.86,'#777'],[1,'#000']].forEach(c => gr.addColorStop(...c));
-  g.fillStyle = gr; g.fillRect(0,0,tw,th); g.globalCompositeOperation = 'source-over';
+/* ---------- ferrofluid lettering and HUD ---------- */
+const title = document.getElementById('title'), bar = document.getElementById('bar'), hide = document.getElementById('hide');
+const FONT = fs => `900 ${fs}px "Arial Black", Impact, sans-serif`;
+function lettering(cv, getText) {
+  const g = cv.getContext('2d'), word = document.createElement('canvas'), wg = word.getContext('2d', {willReadFrequently:true});
+  let edges = [], text = '', size = '';
+  return (t, au, W, fs) => {
+    const str = getText(), H = Math.ceil(fs*2.3);
+    if (str !== text || size !== W+'/'+fs) {   // rebuild only when the words or size change
+      text = str; size = W+'/'+fs;
+      cv.width = word.width = W; cv.height = word.height = H; cv.style.width = W+'px'; cv.style.height = H+'px';
+      wg.font = FONT(fs); wg.textAlign = 'center'; wg.textBaseline = 'middle'; wg.fillText(str, W/2, H/2);
+      const a = wg.getImageData(0,0,W,H).data;
+      edges = [];
+      for (let x = 2; x < W-2; x += Math.max(3, fs*.18)|0) {
+        let top = -1, bot = -1;
+        for (let y = 0; y < H; y++) if (a[(y*W+x)*4+3] > 128) { if (top < 0) top = y; bot = y; }
+        if (top >= 0) edges.push([x,top+2,-1], [x,bot-2,1]);
+      }
+      wg.globalCompositeOperation = 'source-atop';
+      const gr = wg.createLinearGradient(0, H/2-fs/2, 0, H/2+fs/2);
+      [[0,'#000'],[.22,'#000'],[.3,'#fff'],[.4,'#222'],[.55,'#000'],[.8,'#000'],[.86,'#777'],[1,'#000']].forEach(c => gr.addColorStop(...c));
+      wg.fillStyle = gr; wg.fillRect(0,0,W,H);
+    }
+    g.clearRect(0,0,W,H); g.fillStyle = '#000';
+    const w = Math.max(2.5, fs*.14);
+    edges.forEach(([x,y,d], i) => {
+      const len = fs*(.08 + .2*Math.pow(.5+.5*Math.sin(t*2+i*1.7),3) + au.bass*.08);
+      g.beginPath(); g.moveTo(x-w*.7, y); g.quadraticCurveTo(x-w*.1, y+d*len*.25, x, y+d*len);
+      g.quadraticCurveTo(x+w*.1, y+d*len*.25, x+w*.7, y); g.fill();
+    });
+    g.drawImage(word, 0, 0);
+  };
 }
-function drawTitle(t, au) {
-  tg.clearRect(0,0,tw,th); tg.fillStyle = '#000';
-  const w = Math.max(3, fs*.14);
-  edges.forEach(([x,y,d], i) => {
-    const len = fs*(.08 + .2*Math.pow(.5+.5*Math.sin(t*2+i*1.7),3) + au.bass*.08);
-    tg.beginPath(); tg.moveTo(x-w*.7, y); tg.quadraticCurveTo(x-w*.1, y+d*len*.25, x, y+d*len);
-    tg.quadraticCurveTo(x+w*.1, y+d*len*.25, x+w*.7, y); tg.fill();
-  });
-  tg.drawImage(word, 0, 0);
+// bottom controls: each one is a spiked pool of ferrofluid with white lettering
+function pill(cv, getText) {
+  const g = cv.getContext('2d');
+  return (t, au, W, fs) => {
+    const H = 62, pad = 16, r = H/2-pad, x0 = pad+r, x1 = W-pad-r, cy = H/2;
+    if (cv.width !== W*2) { cv.width = W*2; cv.height = H*2; cv.style.width = W+'px'; cv.style.height = H+'px'; }
+    g.setTransform(2,0,0,2,0,0); g.clearRect(0,0,W,H);
+    const straight = x1-x0, arc = Math.PI*r, total = 2*(straight+arc), n = Math.round(total/15);
+    const point = d => {   // position and outward normal along the outline
+      if (d < straight) return [x0+d, cy-r, 0, -1];
+      d -= straight;
+      if (d < arc) { const a = d/r-Math.PI/2; return [x1+r*Math.cos(a), cy+r*Math.sin(a), Math.cos(a), Math.sin(a)]; }
+      d -= arc;
+      if (d < straight) return [x1-d, cy+r, 0, 1];
+      const a = (d-straight)/r+Math.PI/2; return [x0+r*Math.cos(a), cy+r*Math.sin(a), Math.cos(a), Math.sin(a)];
+    };
+    for (let i = 0; i < n; i++) {
+      const [x,y,nx,ny] = point(i/n*total);
+      const len = 5 + 8*Math.pow(.5+.5*Math.sin(t*2.2+i*1.9), 2) + au.bass*4, w = 7, tx = -ny*w, ty = nx*w;
+      const ex = x+nx*len, ey = y+ny*len;
+      g.fillStyle = '#000'; g.beginPath(); g.moveTo(x+tx, y+ty);
+      g.quadraticCurveTo(x+nx*len*.2+tx*.15, y+ny*len*.2+ty*.15, ex, ey);
+      g.quadraticCurveTo(x+nx*len*.2-tx*.15, y+ny*len*.2-ty*.15, x-tx, y-ty); g.fill();
+      g.strokeStyle = 'rgba(255,255,255,.75)'; g.lineWidth = 1; g.beginPath();   // glint on each peak
+      g.moveTo(x+tx*.25, y+ty*.25); g.lineTo(x+nx*len*.6, y+ny*len*.6); g.stroke();
+    }
+    g.fillStyle = '#000'; g.beginPath(); g.roundRect(pad, pad, W-pad*2, r*2, r); g.fill();
+    g.lineCap = 'round'; g.strokeStyle = '#fff'; g.lineWidth = 2.5;            // softbox reflection
+    g.beginPath(); g.moveTo(x0, pad+4); g.lineTo(x0+straight*(.55+.1*Math.sin(t)), pad+4); g.stroke();
+    g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(x0+straight*.35, cy+r-3); g.lineTo(x1, cy+r-3); g.stroke();
+    g.fillStyle = '#fff'; g.font = `700 ${fs}px system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(getText(), W/2, cy+1, W-pad*2-10);
+  };
 }
-makeTitle(); addEventListener('resize', makeTitle);
+const $ = q => document.querySelector(q);
+const items = [
+  pill($('#merge + canvas'), () => 'merge when touching: ' + (mergeBox.checked ? 'on' : 'off')),
+  pill($('#music canvas'), () => audio ? 'stop music' : 'visualize music'),
+  pill($('#more canvas'), () => 'customize'),
+  pill($('#hud canvas'), () => 'click H to toggle HUD')];
+const heading = lettering(title, () => 'open a new window');
+const measure = document.createElement('canvas').getContext('2d');
+function drawHud(t, au) {
+  if (document.body.classList.contains('nohud')) return;
+  const cols = innerWidth > 900 ? 4 : 2, W = Math.floor(Math.min(290, (innerWidth-16)/cols - 2));
+  items.forEach(draw => draw(t, au, W, Math.max(10, Math.min(14, W/17))));
+  const fs = Math.max(16, Math.min(innerWidth*.026, 28));
+  measure.font = FONT(100);
+  heading(t, au, Math.ceil(measure.measureText('open a new window').width*fs/100 + fs), fs);
+  hide.style.left = title.width + 10 + 'px';
+  panel.style.bottom = bar.offsetHeight + 22 + 'px';
+}
+const toggleHud = () => document.body.classList.toggle('nohud');
+$('#hud').onclick = toggleHud;
+addEventListener('keydown', e => { if (e.key.toLowerCase() === 'h' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) toggleHud(); });
 title.onclick = () => window.open(location.href, '_blank', `popup,width=${Math.round(innerWidth*.8)},height=${innerHeight},left=${screenX+outerWidth},top=${screenY}`);
-const hide = document.getElementById('hide');
-const placeHide = () => hide.style.left = tw + 10 + 'px';
-placeHide(); addEventListener('resize', placeHide);
-let hidden = false; hide.onclick = () => { hidden = true; };
 title.onkeydown = e => { if (e.key === 'Enter') title.onclick(); };
+let dismissed = false; hide.onclick = () => { dismissed = true; };
 
 /* ---------- music ---------- */
 const mergeBox = document.getElementById('merge'), musicBtn = document.getElementById('music');
@@ -318,7 +380,7 @@ const snd = quiet();
 function stopMusic() {
   if (!audio) return;
   audio.stream.getTracks().forEach(t => t.stop()); audio.ctx.close(); audio = null;
-  musicBtn.textContent = 'Visualize music'; musicBtn.setAttribute('aria-pressed', false);
+  musicBtn.setAttribute('aria-pressed', false);
 }
 musicBtn.onclick = async () => {
   if (audio) return stopMusic();
@@ -333,7 +395,7 @@ musicBtn.onclick = async () => {
     ctx.createMediaStreamSource(stream).connect(an); ctx.resume();
     audio = {stream, ctx, an, data: new Uint8Array(an.frequencyBinCount)};
     stream.getTracks().forEach(t => t.onended = stopMusic);
-    musicBtn.textContent = 'Stop music'; musicBtn.setAttribute('aria-pressed', true);
+    musicBtn.setAttribute('aria-pressed', true);
   } catch (e) { console.warn(e); }
 };
 function listen(dt) {
@@ -391,8 +453,8 @@ function frame(now) {
   for (const p of peers.values()) if (!A0 && p.snd && Date.now()-p.at < 500) A0 = p.snd;
   const au = A0 || quiet();
   me.rate = .55*(1 + au.level*1.5)*cfg.spin/100;
-  drawTitle(t, au);
-  const off = hidden;
+  drawHud(t, au);
+  const off = dismissed;
   title.style.visibility = hide.style.visibility = off ? 'hidden' : 'visible';
   me.yaw = (me.yaw + me.rate*dt) % (Math.PI*2);
   const cx = v.x + v.w/2, cy = v.y + v.h/2;
@@ -542,7 +604,7 @@ function frame(now) {
   const W = Math.round(v.w*scale), H = Math.round(v.h*scale);
   if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; gl.viewport(0,0,W,H); }
   gl.uniform2f(U.res, W, H); gl.uniform2f(U.view, v.w, v.h);
-  gl.uniform1f(U.time, t); gl.uniform1f(U.iri, iri.value/100); gl.uniform1f(U.px, 1/scale);
+  gl.uniform1f(U.time, t); gl.uniform1f(U.iri, cfg.iri/100); gl.uniform1f(U.px, 1/scale);
   gl.uniform1i(U.nb, visible.length);
   gl.uniform4fv(U.blob, blob); gl.uniform4fv(U.pull, pull); gl.uniform2fv(U.spin, spin);
   const nd = drops.length/4;
@@ -556,8 +618,6 @@ function frame(now) {
   // drop resolution on slower GPUs, restore when there is headroom
   if (dt > .028) quality = Math.max(.45, quality - .01); else if (dt < .019) quality = Math.min(1, quality + .003);
 }
-const iri = document.getElementById('iri');
-iri.oninput = () => document.getElementById('val').textContent = iri.value;
 requestAnimationFrame(frame);
 </script>
 </body>

@@ -33,6 +33,13 @@
 	font-style: normal;
 }
 
+@font-face{
+	font-family: 'roman';
+	src: url('../fonts/RomanGridCaps.ttf') format('truetype');
+	font-weight: normal;
+	font-style: normal;
+}
+
 body {
 	margin: 0;
 	padding: 0;
@@ -284,7 +291,13 @@ text-decoration: underline 1px #aa0000;
 }
 
 
-
+#bismuth {
+	position: absolute;
+	top: 4900px;
+	left: 600px;
+	height : 320px;
+	width: 312px;
+}
 
 
 /*
@@ -335,4 +348,20 @@ left: 2100px;
 	left: 2000px;
 	top: 4000px;
 	
+}
+
+#fractal{
+	position: absolute; 
+	left: 1500px;
+	top: 2000px;
+	
+}
+
+#clauded {
+	position: absolute; 
+	top: 5px;
+	left: 750px;
+	font-family: 'roman', sans-serif;
+	font-size: 25px;
+	color: #aa991e;
 }
